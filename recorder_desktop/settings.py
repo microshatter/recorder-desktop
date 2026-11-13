@@ -39,6 +39,7 @@ class AppSettings:
     dry_run: bool = False  # 只识别不动作
     min_free_mb: int = 500  # 目标盘剩余空间不足时暂停导入
     ui_language: str = "zh_CN"  # zh_CN / en_US / ja_JP
+    autostart: bool = False  # Windows 开机自启（HKCU Run）
 
     @property
     def archive_path(self) -> Path:

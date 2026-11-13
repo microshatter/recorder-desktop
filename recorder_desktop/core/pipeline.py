@@ -96,6 +96,18 @@ class AutoPipeline:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.store = TaskStore(self.state_dir / "tasks.json")
         self._busy = False
+        self._cleanup_partials()
+
+    def _cleanup_partials(self) -> None:
+        """清掉上次异常退出遗留的 .part 半成品，避免越积越多。"""
+        try:
+            for p in self.settings.archive_path.rglob("*.part"):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
     def _state_dir(self) -> Path:
         from ..settings import config_dir
@@ -126,8 +138,11 @@ class AutoPipeline:
                     f"发现录音卡：{card.root}（{card.record_dir}，{len(card.files)} 个文件）"
                 )
                 for f in card.files:
-                    if self._process_file(f):
-                        processed += 1
+                    try:
+                        if self._process_file(f):
+                            processed += 1
+                    except Exception as exc:  # noqa: BLE001
+                        self.log(f"处理失败（下一轮重试）：{f.name}：{type(exc).__name__}: {exc}")
             self.store.save()
         finally:
             self._busy = False

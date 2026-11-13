@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import i18n
+from .. import autostart, i18n
 from ..core.device_service import DeviceService
 from ..core.pipeline import AutoPipeline, TaskRecord, TaskStore
 from ..core.transcribe import LocalAsr
@@ -134,6 +134,7 @@ class MainWindow(QMainWindow):
                           (self.ble_info, self._on_ble_info)):
             sig.connect(slot)
         self._log_lines: list[str] = []
+        self._quitting = False
         self._thread: QThread | None = None
         self._worker: PipelineWorker | None = None
         self._apply_i18n(self.settings.ui_language)
@@ -267,6 +268,10 @@ class MainWindow(QMainWindow):
         self.spin_poll.setRange(1, 60)
         self.spin_poll.setValue(self.settings.poll_seconds)
         form.addRow(tr("set_poll"), self.spin_poll)
+
+        self.chk_autostart = QCheckBox(tr("set_autostart"))
+        self.chk_autostart.setChecked(self.settings.autostart)
+        form.addRow("", self.chk_autostart)
         btn_save = QPushButton(tr("btn_save"))
         btn_save.clicked.connect(self._save_settings)
         form.addRow("", btn_save)
@@ -410,6 +415,13 @@ class MainWindow(QMainWindow):
         self.settings.poll_seconds = self.spin_poll.value()
         try:
             self.settings.ensure_dirs()
+            want_autostart = self.chk_autostart.isChecked()
+            if want_autostart != self.settings.autostart:
+                if autostart.set_enabled(want_autostart):
+                    self.settings.autostart = want_autostart
+                else:
+                    QMessageBox.warning(self, tr("save_failed"), tr("autostart_failed"))
+                    self.chk_autostart.setChecked(self.settings.autostart)
             self.settings.save()
             self._append_log(tr("saved"))
         except Exception as exc:  # noqa: BLE001
@@ -581,6 +593,15 @@ class MainWindow(QMainWindow):
             self.device_service.delete(rows)
 
     # ---------------- tray / close ----------------
+    def _show_window(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _quit_from_tray(self) -> None:
+        self._quitting = True
+        self.close()
+
     def _make_tray(self) -> None:
         pix = QPixmap(32, 32)
         pix.fill(Qt.transparent)
@@ -597,6 +618,9 @@ class MainWindow(QMainWindow):
             if QSystemTrayIcon.isSystemTrayAvailable():
                 self.tray = QSystemTrayIcon(QIcon(pix), self)
                 self.tray.setToolTip(tr("tray_tooltip"))
+                self.tray.activated.connect(
+                    lambda reason: self._show_window()
+                    if reason == QSystemTrayIcon.DoubleClick else None)
                 self.tray.show()
                 self._update_tray_menu()
         except Exception:
@@ -609,9 +633,9 @@ class MainWindow(QMainWindow):
 
         menu = QMenu(self)
         act_show = QAction(tr("tray_show"), self)
-        act_show.triggered.connect(self.showNormal)
+        act_show.triggered.connect(self._show_window)
         act_quit = QAction(tr("tray_quit"), self)
-        act_quit.triggered.connect(self.close)
+        act_quit.triggered.connect(self._quit_from_tray)
         menu.addAction(act_show)
         menu.addSeparator()
         menu.addAction(act_quit)
@@ -619,5 +643,11 @@ class MainWindow(QMainWindow):
         self._tray_menu = menu
 
     def closeEvent(self, event) -> None:
+        if self.tray is not None and not self._quitting:
+            self.hide()
+            event.ignore()
+            self._append_log(tr("minimized_to_tray"))
+            return
+        self.device_service.shutdown()
         self._stop_worker()
         super().closeEvent(event)
