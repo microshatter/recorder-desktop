@@ -2,6 +2,8 @@
 
 QS668 / CB08 录音卡的 Windows 桌面应用（PySide6）：**USB 接入自动发现 → 自动复制校验 → 本地转写（同名 `.txt`）→ 可选安全删除卡内文件**。不依赖云端，录音不离开本机。
 
+> **分支说明**：`older` 分支 = **Python 3.12**，ASR 在主进程内直跑（依赖 numpy 1.26）；`main` 分支 = **Python 3.14**，ASR 改为独立的 3.12 worker 进程。
+
 ## 当前能力
 
 - USB（大容量存储）自动发现：识别 `record` 目录中的 `.wav` / `.opus`（原始 40B/包）
@@ -42,4 +44,5 @@ uv run python main.py
 ## 许可与来源
 
 `recorder_desktop/core/` 下的 `asr.py`、`protocol.py`、`crc16.py` 复用自 MIT 项目 **NextProto**（uui77）与 **record**（lomehong），见 [core/ATTRIBUTION.md](recorder_desktop/core/ATTRIBUTION.md)。
+
 
