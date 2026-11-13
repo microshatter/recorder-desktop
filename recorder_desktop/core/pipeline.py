@@ -7,14 +7,15 @@
 - 任务表持久化到 JSON，GUI 与后台线程共享；
 - message_key/message_detail 供界面多语言（zh_CN/en_US/ja_JP），message 保留日志用中文。
 """
+
 from __future__ import annotations
 
 import json
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Callable
 
 from ..settings import AppSettings
 from . import usb
@@ -33,14 +34,14 @@ STATUS_FAILED = "failed"
 
 @dataclass
 class TaskRecord:
-    key: str                 # 源文件名 + 大小
+    key: str  # 源文件名 + 大小
     source_name: str
     source_size: int
     duration_s: float | None = None
     status: str = STATUS_DETECTED
-    message: str = ""            # 中文日志/兼容字段
-    message_key: str = ""        # i18n key
-    message_detail: str = ""     # 供 {detail} 占位
+    message: str = ""  # 中文日志/兼容字段
+    message_key: str = ""  # i18n key
+    message_detail: str = ""  # 供 {detail} 占位
     archived_path: str = ""
     txt_path: str = ""
     text_preview: str = ""
@@ -79,10 +80,14 @@ class TaskStore:
 class AutoPipeline:
     """无 Qt 依赖；GUI 后台线程调用 process_once()。"""
 
-    def __init__(self, settings: AppSettings, asr: LocalAsr,
-                 on_log: Callable[[str], None] | None = None,
-                 on_task: Callable[[TaskRecord], None] | None = None,
-                 state_dir: Path | None = None):
+    def __init__(
+        self,
+        settings: AppSettings,
+        asr: LocalAsr,
+        on_log: Callable[[str], None] | None = None,
+        on_task: Callable[[TaskRecord], None] | None = None,
+        state_dir: Path | None = None,
+    ):
         self.settings = settings
         self.asr = asr
         self.on_log = on_log or (lambda m: None)
@@ -94,6 +99,7 @@ class AutoPipeline:
 
     def _state_dir(self) -> Path:
         from ..settings import config_dir
+
         return config_dir() / "state"
 
     def log(self, msg: str) -> None:
@@ -116,7 +122,9 @@ class AutoPipeline:
             if not cards:
                 return 0
             for card in cards:
-                self.log(f"发现录音卡：{card.root}（{card.record_dir}，{len(card.files)} 个文件）")
+                self.log(
+                    f"发现录音卡：{card.root}（{card.record_dir}，{len(card.files)} 个文件）"
+                )
                 for f in card.files:
                     if self._process_file(f):
                         processed += 1
@@ -129,14 +137,25 @@ class AutoPipeline:
         key = self._key(f)
         existed = self.store.tasks.get(key)
 
-        if existed and existed.status in (STATUS_DELETED, STATUS_SKIPPED) and existed.txt_path and Path(existed.txt_path).is_file():
+        if (
+            existed
+            and existed.status in (STATUS_DELETED, STATUS_SKIPPED)
+            and existed.txt_path
+            and Path(existed.txt_path).is_file()
+        ):
             return False
-        if existed and existed.status == STATUS_TRANSCRIBED and existed.txt_path and Path(existed.txt_path).is_file():
+        if (
+            existed
+            and existed.status == STATUS_TRANSCRIBED
+            and existed.txt_path
+            and Path(existed.txt_path).is_file()
+        ):
             self.log(f"跳过（已转写）：{f.name}")
             return False
 
-        rec = existed or TaskRecord(key=key, source_name=f.name, source_size=f.size,
-                                    duration_s=f.duration_s)
+        rec = existed or TaskRecord(
+            key=key, source_name=f.name, source_size=f.size, duration_s=f.duration_s
+        )
         rec.status = STATUS_DETECTED
         rec.message = "检测到文件"
         rec.message_key = "msg_detected"
@@ -157,7 +176,9 @@ class AutoPipeline:
         # 1) 复制 + 校验
         day_dir = self.settings.archive_path / time.strftime("%Y-%m-%d")
         try:
-            expected_sha = usb.sha256_file(f.path) if self.settings.auto_delete else None
+            expected_sha = (
+                usb.sha256_file(f.path) if self.settings.auto_delete else None
+            )
             res = usb.copy_and_verify(f.path, day_dir, expected_sha=expected_sha)
         except Exception as exc:  # noqa: BLE001
             rec.status = STATUS_FAILED
@@ -195,8 +216,12 @@ class AutoPipeline:
         rec.txt_path = str(txt)
         rec.text_preview = txt.read_text(encoding="utf-8").strip()[:200]
         rec.status = STATUS_TRANSCRIBED
-        rec.message = "转写完成" + ("，已删除卡内文件" if self.settings.auto_delete else "，保留卡内文件")
-        rec.message_key = "msg_deleted" if self.settings.auto_delete else "msg_transcribed_keep"
+        rec.message = "转写完成" + (
+            "，已删除卡内文件" if self.settings.auto_delete else "，保留卡内文件"
+        )
+        rec.message_key = (
+            "msg_deleted" if self.settings.auto_delete else "msg_transcribed_keep"
+        )
         self.store.upsert(rec)
         self.on_task(rec)
 

@@ -1,4 +1,5 @@
 """自动流水线编排单测（Fake ASR，不加载模型、不碰真机/卡）。"""
+
 from __future__ import annotations
 
 import tempfile
@@ -9,7 +10,9 @@ from unittest import mock
 
 from recorder_desktop.core import usb
 from recorder_desktop.core.pipeline import (
-    AutoPipeline, STATUS_DELETED, STATUS_TRANSCRIBED,
+    STATUS_DELETED,
+    STATUS_TRANSCRIBED,
+    AutoPipeline,
 )
 from recorder_desktop.settings import AppSettings
 
@@ -43,8 +46,12 @@ class PipelineTest(unittest.TestCase):
         make_wav(rec_dir / "call01.wav", 1.5)
         snapshot = usb.scan_recordings(rec_dir)
         archive = root / "archive"
-        settings = AppSettings(archive_dir=str(archive), model_cache_dir=str(root / "models"),
-                               auto_delete=auto_delete, dry_run=dry_run)
+        settings = AppSettings(
+            archive_dir=str(archive),
+            model_cache_dir=str(root / "models"),
+            auto_delete=auto_delete,
+            dry_run=dry_run,
+        )
         fake = FakeAsr()
         pipe = AutoPipeline(settings, fake, state_dir=root / "state")
         cards = [usb.CardVolume(card_root, rec_dir, snapshot)]
@@ -71,7 +78,9 @@ class PipelineTest(unittest.TestCase):
     def test_delete_card_file_after_success(self) -> None:
         pipe, fake, rec_dir, archive, _ = self._setup(auto_delete=True)
         pipe.process_once()
-        self.assertFalse((rec_dir / "call01.wav").exists(), "开启自动删除时应在成功后删除")
+        self.assertFalse(
+            (rec_dir / "call01.wav").exists(), "开启自动删除时应在成功后删除"
+        )
         tasks = list(pipe.store.tasks.values())
         self.assertEqual(tasks[0].status, STATUS_DELETED)
 

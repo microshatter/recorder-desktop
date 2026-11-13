@@ -1,16 +1,32 @@
 """主窗口：自动导入表格 + 设置 + 日志；后台线程跑流水线。支持 zh_CN/en_US/ja_JP 即时切换。"""
+
 from __future__ import annotations
 
 import logging
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, Qt, Signal, Slot
+from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
-    QPushButton, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -18,13 +34,20 @@ from .. import i18n
 from ..core.pipeline import AutoPipeline, TaskRecord, TaskStore
 from ..core.transcribe import LocalAsr
 from ..i18n import tr
-from ..logging_setup import log_file_path, setup_logging
+from ..logging_setup import log_file_path
 from ..qt_i18n import install_qt_translations
 from ..settings import AppSettings, config_dir
 
 log = logging.getLogger("recorder_desktop.ui")
 
-COLUMN_KEYS = ["col_file", "col_size", "col_duration", "col_status", "col_message", "col_preview"]
+COLUMN_KEYS = [
+    "col_file",
+    "col_size",
+    "col_duration",
+    "col_status",
+    "col_message",
+    "col_preview",
+]
 
 
 class PipelineWorker(QObject):
@@ -38,7 +61,8 @@ class PipelineWorker(QObject):
         self._stop = threading.Event()
         self.asr = LocalAsr(settings.model_cache_dir, language=settings.language)
         self.pipeline = AutoPipeline(
-            settings, self.asr,
+            settings,
+            self.asr,
             on_log=lambda m: self.log_line.emit(m),
             on_task=lambda t: self.task_updated.emit(t),
         )
@@ -58,7 +82,9 @@ class PipelineWorker(QObject):
                 if n:
                     self.log_line.emit(tr("worker_round", count=n))
             except Exception as exc:  # noqa: BLE001
-                self.log_line.emit(tr("worker_error", detail=f"{type(exc).__name__}: {exc}"))
+                self.log_line.emit(
+                    tr("worker_error", detail=f"{type(exc).__name__}: {exc}")
+                )
             self._stop.wait(max(1, int(self.settings.poll_seconds)))
 
     def stop(self) -> None:
@@ -86,6 +112,7 @@ class MainWindow(QMainWindow):
         i18n.set_language(lang)
         self.settings.ui_language = lang
         from PySide6.QtWidgets import QApplication
+
         install_qt_translations(QApplication.instance(), lang)
 
     def _rebuild_ui(self) -> None:
@@ -144,7 +171,9 @@ class MainWindow(QMainWindow):
         self.table = QTableWidget(0, len(COLUMN_KEYS))
         self.table.setHorizontalHeaderLabels([tr(k) for k in COLUMN_KEYS])
         for i in range(5):
-            self.table.horizontalHeader().setSectionResizeMode(i, QHeaderView.ResizeToContents)
+            self.table.horizontalHeader().setSectionResizeMode(
+                i, QHeaderView.ResizeToContents
+            )
         self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -183,9 +212,17 @@ class MainWindow(QMainWindow):
         form.addRow(tr("set_language"), self.cmb_lang)
 
         self.cmb_asr_lang = QComboBox()
-        for code, label in (("auto", "Auto"), ("zh", "中文"), ("en", "English"), ("ja", "日本語"), ("ko", "한국어")):
+        for code, label in (
+            ("auto", "Auto"),
+            ("zh", "中文"),
+            ("en", "English"),
+            ("ja", "日本語"),
+            ("ko", "한국어"),
+        ):
             self.cmb_asr_lang.addItem(label, code)
-        self.cmb_asr_lang.setCurrentIndex(max(0, self.cmb_asr_lang.findData(self.settings.language)))
+        self.cmb_asr_lang.setCurrentIndex(
+            max(0, self.cmb_asr_lang.findData(self.settings.language))
+        )
         form.addRow("ASR", self.cmb_asr_lang)
 
         self.spin_poll = QSpinBox()
@@ -263,16 +300,26 @@ class MainWindow(QMainWindow):
             self.table.setItem(row, 0, QTableWidgetItem())
             self.table.item(row, 0).setData(Qt.UserRole, rec.key)
         dur = f"{rec.duration_s:.1f}s" if rec.duration_s else ""
-        values = [rec.source_name, self._fmt(rec.source_size), dur,
-                  self._localized_status(rec.status), self._localized_message(rec),
-                  (rec.text_preview or "").replace("\n", " ")]
+        values = [
+            rec.source_name,
+            self._fmt(rec.source_size),
+            dur,
+            self._localized_status(rec.status),
+            self._localized_message(rec),
+            (rec.text_preview or "").replace("\n", " "),
+        ]
         for col, val in enumerate(values):
             if self.table.item(row, col) is None:
                 self.table.setItem(row, col, QTableWidgetItem())
             self.table.item(row, col).setText(val)
         self.table.scrollToBottom()
-        self.status.showMessage(tr("sb_updated", name=rec.source_name,
-                                   status=self._localized_status(rec.status)))
+        self.status.showMessage(
+            tr(
+                "sb_updated",
+                name=rec.source_name,
+                status=self._localized_status(rec.status),
+            )
+        )
 
     def _find_row(self, key: str) -> int:
         for r in range(self.table.rowCount()):
@@ -300,8 +347,11 @@ class MainWindow(QMainWindow):
     def _toggle_auto_delete(self, checked: bool) -> None:
         if checked:
             ok = QMessageBox.question(
-                self, tr("confirm_delete_title"), tr("confirm_delete_body"),
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                self,
+                tr("confirm_delete_title"),
+                tr("confirm_delete_body"),
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
             )
             if ok != QMessageBox.Yes:
                 self.chk_auto_delete.setChecked(False)
@@ -328,13 +378,16 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, tr("save_failed"), str(exc))
 
     def _pick_dir(self, edit: QLineEdit) -> None:
-        d = QFileDialog.getExistingDirectory(self, tr("btn_browse"), edit.text() or str(Path.home()))
+        d = QFileDialog.getExistingDirectory(
+            self, tr("btn_browse"), edit.text() or str(Path.home())
+        )
         if d:
             edit.setText(d)
 
     def _open_dir(self, path: Path) -> None:
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QDesktopServices
+
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
     # ---------------- tray / close ----------------
@@ -349,7 +402,8 @@ class MainWindow(QMainWindow):
         self.tray = None
         self._tray_menu = None
         try:
-            from PySide6.QtWidgets import QMenu, QSystemTrayIcon
+            from PySide6.QtWidgets import QSystemTrayIcon
+
             if QSystemTrayIcon.isSystemTrayAvailable():
                 self.tray = QSystemTrayIcon(QIcon(pix), self)
                 self.tray.setToolTip(tr("tray_tooltip"))
@@ -362,6 +416,7 @@ class MainWindow(QMainWindow):
         if not self.tray:
             return
         from PySide6.QtWidgets import QMenu
+
         menu = QMenu(self)
         act_show = QAction(tr("tray_show"), self)
         act_show.triggered.connect(self.showNormal)
@@ -373,7 +428,6 @@ class MainWindow(QMainWindow):
         self.tray.setContextMenu(menu)
         self._tray_menu = menu
 
-    def closeEvent(self, event) -> None:  # noqa: N802
+    def closeEvent(self, event) -> None:
         self._stop_worker()
         super().closeEvent(event)
-

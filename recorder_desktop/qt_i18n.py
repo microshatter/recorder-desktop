@@ -1,4 +1,5 @@
 """界面与系统对话框的翻译安装（Qt 标准按钮用 qtbase 翻译，本应用字符串用 i18n.tr）。"""
+
 from __future__ import annotations
 
 from pathlib import Path

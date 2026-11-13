@@ -2,15 +2,15 @@
 
 只处理"录音卡以数据线接电脑、被识别为大容量存储"这一条链路；不依赖蓝牙。
 """
+
 from __future__ import annotations
 
 import hashlib
 import os
-import shutil
 import wave
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
 
 AUDIO_SUFFIXES = (".wav", ".opus")
 RECORD_DIR_NAMES = ("record", "RECORD", "Record", "REC")
@@ -21,7 +21,7 @@ class RecordedFile:
     path: Path
     name: str
     size: int
-    kind: str            # wav / opus / opus_ogg
+    kind: str  # wav / opus / opus_ogg
     duration_s: float | None
 
 
@@ -76,7 +76,7 @@ def opus_duration_s(path: Path) -> float | None:
         head = path.open("rb").read(4)
         size = path.stat().st_size
         if head[:4] == b"OggS":
-            return None          # Ogg 容器：时长交给解码器，这里不猜
+            return None  # Ogg 容器：时长交给解码器，这里不猜
         if size > 0 and size % 40 == 0:
             return round(size / 40 * 0.02, 2)
     except Exception:
@@ -188,7 +188,9 @@ class CopyResult:
     skipped_duplicate: bool = False
 
 
-def copy_and_verify(src: Path, dst_dir: Path, *, expected_sha: str | None = None) -> CopyResult:
+def copy_and_verify(
+    src: Path, dst_dir: Path, *, expected_sha: str | None = None
+) -> CopyResult:
     """复制到 .part → 校验 → 原子改名；失败不留半成品，也不动源文件。
 
     expected_sha 用于幂等：若内容完全相同，返回 skipped_duplicate。
@@ -196,11 +198,22 @@ def copy_and_verify(src: Path, dst_dir: Path, *, expected_sha: str | None = None
     dst_dir.mkdir(parents=True, exist_ok=True)
     if expected_sha:
         for existing in dst_dir.iterdir():
-            if existing.is_file() and existing.name.startswith(src.stem) and existing.suffix.lower() == src.suffix.lower():
+            if (
+                existing.is_file()
+                and existing.name.startswith(src.stem)
+                and existing.suffix.lower() == src.suffix.lower()
+            ):
                 try:
                     if sha256_file(existing) == expected_sha:
-                        return CopyResult(src, existing, expected_sha, existing.stat().st_size,
-                                          True, "同名同内容已存在，跳过复制", True)
+                        return CopyResult(
+                            src,
+                            existing,
+                            expected_sha,
+                            existing.stat().st_size,
+                            True,
+                            "同名同内容已存在，跳过复制",
+                            True,
+                        )
                 except OSError:
                     pass
     dst = unique_path(dst_dir, src.name)

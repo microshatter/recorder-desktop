@@ -4,6 +4,7 @@
 - 懒加载：首次转写才加载模型（约 15–30s），之后常驻；
 - 原始 40B Opus 由上游 asr.py 负责 wrap→Ogg→解码（依赖 ffmpeg 在 PATH）。
 """
+
 from __future__ import annotations
 
 import logging
@@ -20,7 +21,9 @@ class AsrUnavailable(RuntimeError):
 
 
 class LocalAsr:
-    def __init__(self, model_cache_dir: str, language: str = "auto", device: str = "cpu"):
+    def __init__(
+        self, model_cache_dir: str, language: str = "auto", device: str = "cpu"
+    ):
         self.model_cache_dir = str(model_cache_dir)
         self.language = language
         self.device = device
@@ -48,7 +51,7 @@ class LocalAsr:
             )
         except _asr.AsrNotAvailable as exc:
             raise AsrUnavailable(str(exc)) from exc
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise AsrUnavailable(f"{type(exc).__name__}: {exc}") from exc
         text = (result.get("text") or "").strip()
         result["text"] = text

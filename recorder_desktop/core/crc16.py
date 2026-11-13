@@ -4,6 +4,7 @@
     RefIn/RefOut = false/false, XorOut = 0x0000
     检验向量: ASCII "123456789" -> 0x31C3
 """
+
 # 预生成 256 项查表，加速逐字节计算
 _TABLE = []
 for _byte in range(256):
@@ -14,6 +15,8 @@ for _byte in range(256):
         else:
             _crc = (_crc << 1) & 0xFFFF
     _TABLE.append(_crc)
+
+
 def crc16_xmodem(data: bytes, crc: int = 0x0000) -> int:
     """计算 CRC-16/XMODEM。
     协议约定：输入为帧头中的 LEN 两个原始字节 + DATA，

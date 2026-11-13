@@ -3,6 +3,7 @@
 不依赖 Qt Linguist 的 .ts/.qm 构建链（本项目界面字符串用代码内字典维护，
 便于 CI 校验三种语言 key 完整）。标准对话框按钮由 app.py 加载 Qt 自带 qtbase 翻译。
 """
+
 from __future__ import annotations
 
 LANGUAGES = ("zh_CN", "en_US", "ja_JP")

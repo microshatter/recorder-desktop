@@ -2,9 +2,9 @@
 
 运行：.cache/venv-asr/Scripts/python.exe -m unittest discover -s tests -v
 """
+
 from __future__ import annotations
 
-import struct
 import tempfile
 import unittest
 import wave
@@ -12,7 +12,6 @@ from pathlib import Path
 
 from recorder_desktop.core import usb
 from recorder_desktop.core.pipeline import TaskRecord, TaskStore
-from recorder_desktop.core.usb import RecordedFile
 
 
 def make_wav(path: Path, seconds: float = 1.0, rate: int = 16000) -> None:

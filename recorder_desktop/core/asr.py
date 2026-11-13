@@ -4,21 +4,17 @@
 首次运行会自动下载 ONNX 量化模型（SenseVoiceSmall 约 242MB，Paraformer 约 889MB），
 之后完全离线可用。模型下载使用标准库 urllib，不依赖 modelscope。
 """
+
 from __future__ import annotations
+
 import asyncio
-import hashlib
-import json
 import logging
 import os
-import ssl
 import sys
-import tarfile
 import traceback
-import urllib.request
 import urllib.error
-import zipfile
+import urllib.request
 from pathlib import Path
-from typing import Optional
 
 logger = logging.getLogger(__name__)
 
@@ -52,15 +48,18 @@ MODELS = {
         "id": "danieldong/sensevoice-small-onnx-quant",
         "label": "SenseVoiceSmall（通用·快速·多语种，242MB ONNX）",
         "languages": ("auto", "zh", "en", "yue", "ja", "ko"),
-        "onnx_files": ("model_quant.onnx", "config.yaml", "am.mvn",
-                       "chn_jpn_yue_eng_ko_spectok.bpe.model"),
+        "onnx_files": (
+            "model_quant.onnx",
+            "config.yaml",
+            "am.mvn",
+            "chn_jpn_yue_eng_ko_spectok.bpe.model",
+        ),
     },
     "paraformer": {
         "id": "iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-onnx",
         "label": "Paraformer-zh（中文高精度，约 889MB ONNX）",
         "languages": ("auto", "zh", "en"),
-        "onnx_files": ("model_quant.onnx", "config.yaml", "am.mvn",
-                       "tokens.json"),
+        "onnx_files": ("model_quant.onnx", "config.yaml", "am.mvn", "tokens.json"),
     },
 }
 LANGUAGES = MODELS["sensevoice"]["languages"]
@@ -68,14 +67,16 @@ LANGUAGES = MODELS["sensevoice"]["languages"]
 VAD_MODEL_ID = "iic/speech_fsmn_vad_zh-cn-16k-common-onnx"
 VAD_ONNX_FILES = ("model_quant.onnx", "config.yaml", "am.mvn")
 
-SPK_MODEL_ID = "iic/speech_campplus_sv_zh-cn_16k-common"  # 说话人分离（需 funasr-onnx >= 1.x）
+SPK_MODEL_ID = (
+    "iic/speech_campplus_sv_zh-cn_16k-common"  # 说话人分离（需 funasr-onnx >= 1.x）
+)
 
 DEVICE_DEFAULT = "cpu"
 SPK_MODEL_DEFAULT = None
 
 _models: dict[str, object] = {}
-_current_config: Optional[tuple] = None
-_model_cache_dir: Optional[str] = None
+_current_config: tuple | None = None
+_model_cache_dir: str | None = None
 
 
 class AsrNotAvailable(RuntimeError):
@@ -89,8 +90,9 @@ def is_loaded() -> bool:
 def _get_model_cache_dir() -> str:
     global _model_cache_dir
     if _model_cache_dir is None:
-        _model_cache_dir = os.path.join(os.path.expanduser("~"),
-                                        ".cache", "modelscope", "hub")
+        _model_cache_dir = os.path.join(
+            os.path.expanduser("~"), ".cache", "modelscope", "hub"
+        )
     return _model_cache_dir
 
 
@@ -105,8 +107,12 @@ def _onnx_spec(model_id: str) -> tuple[str, list[str]]:
     if model_id == MODELS["sensevoice"]["id"]:
         return (
             "danieldong/sensevoice-small-onnx-quant",
-            ["model_quant.onnx", "config.yaml", "am.mvn",
-             "chn_jpn_yue_eng_ko_spectok.bpe.model"],
+            [
+                "model_quant.onnx",
+                "config.yaml",
+                "am.mvn",
+                "chn_jpn_yue_eng_ko_spectok.bpe.model",
+            ],
         )
     if model_id == MODELS["paraformer"]["id"]:
         return (
@@ -135,22 +141,31 @@ def _modelscope_file_url(repo_id: str, filename: str, revision: str = "master") 
       2) /repo?RepoRevision=&File=         —— 旧端点（部分仓库仍可用）
     """
     import urllib.parse
+
     encoded_name = urllib.parse.quote(filename, safe="")
-    return (f"https://www.modelscope.cn/api/v1/models/{repo_id}/"
-            f"resolve/{revision}/{encoded_name}")
+    return (
+        f"https://www.modelscope.cn/api/v1/models/{repo_id}/"
+        f"resolve/{revision}/{encoded_name}"
+    )
 
 
-def _modelscope_file_url_fallback(repo_id: str, filename: str, revision: str = "master") -> str:
+def _modelscope_file_url_fallback(
+    repo_id: str, filename: str, revision: str = "master"
+) -> str:
     """ModelScope 旧端点格式兜底。"""
     import urllib.parse
+
     encoded_name = urllib.parse.quote(filename, safe="")
-    return (f"https://www.modelscope.cn/api/v1/models/{repo_id}/"
-            f"repo?RepoRevision={revision}&File={encoded_name}")
+    return (
+        f"https://www.modelscope.cn/api/v1/models/{repo_id}/"
+        f"repo?RepoRevision={revision}&File={encoded_name}"
+    )
 
 
 def _hf_mirror_file_url(repo_id: str, filename: str) -> str:
     """返回 HuggingFace 镜像单文件直链（hf-mirror.com）。"""
     import urllib.parse
+
     encoded_name = urllib.parse.quote(filename, safe="")
     return f"https://hf-mirror.com/{repo_id}/resolve/main/{encoded_name}"
 
@@ -178,7 +193,7 @@ def _fmt_size(n: int) -> str:
 
 def _http_download(url: str, target_path: str, desc: str = "") -> None:
     """用 Python 标准库下载文件，带进度显示和断点续传。"""
-    import urllib.request
+
     logger.info("%s", desc)
     existing = os.path.getsize(target_path) if os.path.isfile(target_path) else 0
     req = urllib.request.Request(url)
@@ -205,8 +220,12 @@ def _http_download(url: str, target_path: str, desc: str = "") -> None:
                     if total and total > 0:
                         pct = int(downloaded * 100 / total)
                         if pct != last_pct and pct % 10 == 0:
-                            logger.info("  %d%% (%s / %s)",
-                                        pct, _fmt_size(downloaded), _fmt_size(total))
+                            logger.info(
+                                "  %d%% (%s / %s)",
+                                pct,
+                                _fmt_size(downloaded),
+                                _fmt_size(total),
+                            )
                             last_pct = pct
     except Exception:
         if os.path.isfile(target_path):
@@ -228,6 +247,7 @@ def _download_model(model_id: str) -> str:
     # 优先用 modelscope（如可用）
     try:
         from modelscope.hub.snapshot_download import snapshot_download
+
         cache_dir = _get_model_cache_dir()
         logger.info("使用 modelscope 下载：%s", repo_id)
         local_dir = snapshot_download(repo_id, cache_dir=cache_dir)
@@ -239,19 +259,23 @@ def _download_model(model_id: str) -> str:
     # 兜底：逐文件下载（先试 ModelScope，失败回退 HF 镜像）
     # HF 镜像里 SenseVoice 是 FunAudioLLM/SenseVoiceSmall，cam++ 别名不同，
     # 所以这里只给 SenseVoice + VAD 的 HF 兜底（其他先试 MS 失败就提示手动）
-    known_hf_aliases: dict[str, Optional[str]] = {
+    known_hf_aliases: dict[str, str | None] = {
         "danieldong/sensevoice-small-onnx-quant": "FunAudioLLM/SenseVoiceSmall",
         "iic/speech_fsmn_vad_zh-cn-16k-common-onnx": None,
         "iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-onnx": None,
         "iic/speech_campplus_sv_zh-cn_16k-common": "WenhaoZhao/campplus-onnx",
     }
 
-    missing = [f for f in files if not os.path.isfile(os.path.join(local_dir, f))
-               or os.path.getsize(os.path.join(local_dir, f)) == 0]
+    missing = [
+        f
+        for f in files
+        if not os.path.isfile(os.path.join(local_dir, f))
+        or os.path.getsize(os.path.join(local_dir, f)) == 0
+    ]
     if not missing:
         return local_dir
 
-    last_err: Optional[Exception] = None
+    last_err: Exception | None = None
     total = len(missing)
     for idx, filename in enumerate(missing, start=1):
         target_path = os.path.join(local_dir, filename)
@@ -265,14 +289,14 @@ def _download_model(model_id: str) -> str:
         ok = False
         for u_idx, url in enumerate(urls):
             try:
-                desc = f"[{idx}/{total}] 下载模型 {repo_id} → {filename}（镜像 {u_idx+1}/{len(urls)}）"
+                desc = f"[{idx}/{total}] 下载模型 {repo_id} → {filename}（镜像 {u_idx + 1}/{len(urls)}）"
                 _http_download(url, target_path, desc)
                 if os.path.isfile(target_path) and os.path.getsize(target_path) > 0:
                     ok = True
                     break
             except Exception as e:
                 last_err = e
-                logger.warning("文件 %s 镜像 %d 下载失败：%s", filename, u_idx+1, e)
+                logger.warning("文件 %s 镜像 %d 下载失败：%s", filename, u_idx + 1, e)
                 continue
         if not ok:
             # 列出手动下载指引
@@ -285,8 +309,7 @@ def _download_model(model_id: str) -> str:
             manual_hint = (
                 f"自动下载失败（最后错误：{last_err}）。\n"
                 f"请手动从 ModelScope 下载 {repo_id} 以下文件，"
-                f"全部放到目录：{local_dir}\n"
-                + "\n".join(ms_urls)
+                f"全部放到目录：{local_dir}\n" + "\n".join(ms_urls)
             )
             raise AsrNotAvailable(manual_hint)
 
@@ -296,15 +319,15 @@ def _download_model(model_id: str) -> str:
         return local_dir
 
     raise AsrNotAvailable(
-        f"模型 {repo_id} 下载后缺少必要文件；请检查 {local_dir} 下是否包含：{files}")
+        f"模型 {repo_id} 下载后缺少必要文件；请检查 {local_dir} 下是否包含：{files}"
+    )
 
 
-
-def _make_model(model_key: str, device: str, spk_model: Optional[str]):
+def _make_model(model_key: str, device: str, spk_model: str | None):
     """按配置构造 funasr_onnx 模型实例。"""
     # ① 基础模型 + VAD：必选，先导入（失败就直接报错）
     try:
-        from funasr_onnx import SenseVoiceSmall, Paraformer, Fsmn_vad
+        from funasr_onnx import Fsmn_vad, Paraformer, SenseVoiceSmall
     except Exception as exc:
         tb = traceback.format_exc()
         logger.error("ASR 基础模型导入失败：%s\n%s", exc, tb)
@@ -326,7 +349,7 @@ def _make_model(model_key: str, device: str, spk_model: Optional[str]):
     if spk_model:
         try:
             from funasr_onnx import Campplus as Campplus_cls  # type: ignore
-        except Exception as exc:
+        except Exception:
             logger.warning(
                 "当前 funasr-onnx 版本（0.4.x）不含 Campplus 说话人分离类，"
                 "完整说话人分离不可用；但 Paraformer 自带基础说话人分段标注。\n"
@@ -337,8 +360,12 @@ def _make_model(model_key: str, device: str, spk_model: Optional[str]):
             Campplus_cls = None
 
     spec = MODELS[model_key]
-    logger.info("加载模型 %s（device=%s, spk=%s；首次运行会自动下载）...",
-                spec["label"], device, spk_model or "off")
+    logger.info(
+        "加载模型 %s（device=%s, spk=%s；首次运行会自动下载）...",
+        spec["label"],
+        device,
+        spk_model or "off",
+    )
 
     model_dir = _download_model(spec["id"])
     vad_dir = _download_model(VAD_MODEL_ID)
@@ -366,13 +393,16 @@ def _make_model(model_key: str, device: str, spk_model: Optional[str]):
     return {"model": model, "vad": vad, "spk": spk, "model_key": model_key}
 
 
-def _get_model(model_key: str, device: str, spk_model: Optional[str]):
+def _get_model(model_key: str, device: str, spk_model: str | None):
     global _current_config
     cfg = (model_key, device, spk_model)
     if model_key not in _models or _current_config != cfg:
         if _current_config and _current_config != cfg:
-            logger.warning("ASR 配置变更，重新加载模型（首次加载较慢）：%s -> %s",
-                           _current_config, cfg)
+            logger.warning(
+                "ASR 配置变更，重新加载模型（首次加载较慢）：%s -> %s",
+                _current_config,
+                cfg,
+            )
         _models[model_key] = _make_model(model_key, device, spk_model)
         _current_config = cfg
     return _models[model_key]
@@ -385,6 +415,7 @@ def _ensure_audio_deps(audio_path: str) -> None:
     "ModuleNotFoundError: No module named 'pydub'" 这样的底层报错。
     """
     import os
+
     suffix = os.path.splitext(audio_path)[1].lower()
     is_wav = suffix == ".wav"
     # 即使是 wav，也尽量在进 funasr 之前把 pydub 装上，因为内部调用链可能仍有兜底转换。
@@ -403,6 +434,7 @@ def _ensure_audio_deps(audio_path: str) -> None:
     # 2) 非 wav 时再额外检查 ffmpeg.exe 在 PATH 里（pydub 调它做真正解码）
     if not is_wav:
         import shutil
+
         if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
             raise AsrNotAvailable(
                 "系统里找不到 ffmpeg（pydub 解码 mp3 等非 wav 格式需要它）。\n"
@@ -420,6 +452,7 @@ def _ensure_audio_deps(audio_path: str) -> None:
 def _strip_sensevoice_tokens(text: str) -> str:
     """清除 SenseVoice 输出里的特殊 token（<|zh|><|NEUTRAL|> 等），返回可读文本。"""
     import re
+
     text = re.sub(r"<\|[^>]+\|>", "", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
@@ -448,6 +481,7 @@ def _split_segment_by_punctuation(text: str, start_ms: int, end_ms: int) -> list
 
     # 1. 按句子结束标点切分，保留标点在句尾
     import re
+
     # 在结束标点后面切分（标点保留在前一句）
     parts = re.split(r"(?<=[。！？；!?;])\s*", text)
     parts = [p.strip() for p in parts if p.strip()]
@@ -476,12 +510,16 @@ def _split_segment_by_punctuation(text: str, start_ms: int, end_ms: int) -> list
             # 最后一段直接到 end_ms，避免 rounding 误差
             sub_end = end_ms
         else:
-            sub_end = start_ms + int(duration * (sum(len(x) for x in merged[:i+1]) / total_chars))
-        result.append({
-            "start": cursor,
-            "end": max(sub_end, cursor + 50),  # 最小 50ms，防止 0 长段
-            "text": p,
-        })
+            sub_end = start_ms + int(
+                duration * (sum(len(x) for x in merged[: i + 1]) / total_chars)
+            )
+        result.append(
+            {
+                "start": cursor,
+                "end": max(sub_end, cursor + 50),  # 最小 50ms，防止 0 长段
+                "text": p,
+            }
+        )
         cursor = sub_end
 
     return result
@@ -495,6 +533,7 @@ def _strip_paraformer_preds(text: str) -> str:
     这里去掉 preds 标记，把每段括号内容取出并拼接。
     """
     import re
+
     # 去掉首尾的 [preds: 和 pred]
     text = re.sub(r"\[preds:", "", text)
     text = re.sub(r"\s*pred\]", "", text)
@@ -530,8 +569,12 @@ def _apply_volume_gain(data, gain: str = "auto"):
             return data
         target_peak = 0.9
         scale = target_peak / peak
-        logger.info("音量增益（自动峰值归一化）：peak=%.4f → %.4f，缩放 %.1fx",
-                    peak, target_peak, scale)
+        logger.info(
+            "音量增益（自动峰值归一化）：peak=%.4f → %.4f，缩放 %.1fx",
+            peak,
+            target_peak,
+            scale,
+        )
         data = data * scale
     else:
         try:
@@ -557,10 +600,10 @@ def _prepare_audio_16k(audio_path: str, gain: str = "auto") -> str:
 
     gain: 音量增益 "auto"(峰值归一化) / "2x"/"3x"/"5x"(固定倍数) / "off"(不处理)
     """
-    import os
     import tempfile
-    import soundfile as sf
+
     import numpy as np
+    import soundfile as sf
 
     need_gain = gain not in ("off", "", None)
 
@@ -572,10 +615,11 @@ def _prepare_audio_16k(audio_path: str, gain: str = "auto") -> str:
             with open(audio_path, "rb") as _f:
                 _head = _f.read(4)
             if audio_path.lower().endswith(".opus") and _head != b"OggS":
-                from .protocol import wrap_raw_opus_file
                 import tempfile as _tf
-                _tmp = _tf.NamedTemporaryFile(
-                    suffix=".ogg.opus", delete=False)
+
+                from .protocol import wrap_raw_opus_file
+
+                _tmp = _tf.NamedTemporaryFile(suffix=".ogg.opus", delete=False)
                 _tmp.close()
                 wrap_raw_opus_file(audio_path, _tmp.name)
                 logger.info("raw Opus 已包装为 Ogg: %s", _tmp.name)
@@ -584,6 +628,7 @@ def _prepare_audio_16k(audio_path: str, gain: str = "auto") -> str:
             logger.warning("raw Opus 包装失败: %s", _exc)
         logger.info("soundfile 读不了，用 pydub 解码再存 wav")
         from pydub import AudioSegment
+
         seg = AudioSegment.from_file(audio_path)
         if seg.frame_rate == 16000 and seg.channels == 1 and not need_gain:
             return audio_path
@@ -591,8 +636,12 @@ def _prepare_audio_16k(audio_path: str, gain: str = "auto") -> str:
         tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
         tmp.close()
         seg16.export(tmp.name, format="wav")
-        logger.info("pydub 重采样 16k 单声道：%s -> %s (%.1fs)",
-                    audio_path, tmp.name, len(seg16) / 1000.0)
+        logger.info(
+            "pydub 重采样 16k 单声道：%s -> %s (%.1fs)",
+            audio_path,
+            tmp.name,
+            len(seg16) / 1000.0,
+        )
         if not need_gain:
             return tmp.name
         # 需要增益：用 soundfile 重新读取 pydub 输出的 wav
@@ -631,7 +680,7 @@ def _transcribe_once(
     device: str,
     spk: bool,
     volume_gain: str = "auto",
-) -> tuple[str, Optional[list], Optional[list], str]:
+) -> tuple[str, list | None, list | None, str]:
     """执行一次转写，返回 (文本, 说话人分段列表或 None, 片段列表或 None, spk_mode)。
 
     片段列表格式：[{"start": ms, "end": ms, "text": ..., "speaker": 0}, ...]
@@ -670,8 +719,8 @@ def _transcribe_once(
 
     # 按 VAD 切片做 ASR：seg 是 [start_ms, end_ms]，需要切出音频片段存临时 wav
     import tempfile
+
     import soundfile as sf
-    import numpy as np
 
     full_audio, full_sr = sf.read(prepared_path)
     if full_audio.ndim > 1:
@@ -701,8 +750,14 @@ def _transcribe_once(
             # 基于标点的二次断句：把长 VAD 段（可能含多句）拆成句子级子段
             sub_segs = _split_segment_by_punctuation(text, start_ms, end_ms)
             seg_data.extend(sub_segs)
-            logger.debug("片段 %d (%d-%dms)：%s → 拆分为 %d 子段",
-                         idx, start_ms, end_ms, text[:50], len(sub_segs))
+            logger.debug(
+                "片段 %d (%d-%dms)：%s → 拆分为 %d 子段",
+                idx,
+                start_ms,
+                end_ms,
+                text[:50],
+                len(sub_segs),
+            )
         except Exception as exc:
             logger.warning("片段 %d 识别失败：%s", idx, exc)
             texts.append("")
@@ -727,7 +782,7 @@ def _transcribe_once(
 
 def _merge_speaker_into_segments(
     seg_data: list[dict],
-    speaker_segments: Optional[list],
+    speaker_segments: list | None,
     spk_enable: bool,
 ) -> str:
     """把说话人信息合并到 seg_data 里，每段加 `speaker` 字段（0 开始）。
@@ -787,7 +842,9 @@ async def transcribe_file(
     """异步转写文件（内部用线程池执行阻塞推理）。"""
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(
-        None, lambda: transcribe_file_sync(path, language, model, spk, device, volume_gain))
+        None,
+        lambda: transcribe_file_sync(path, language, model, spk, device, volume_gain),
+    )
 
 
 def transcribe_file_sync(
@@ -805,14 +862,15 @@ def transcribe_file_sync(
     if language not in MODELS[model]["languages"]:
         raise ValueError(
             f"language={language} 不被 model={model} 支持，"
-            f"可选：{list(MODELS[model]['languages'])}")
+            f"可选：{list(MODELS[model]['languages'])}"
+        )
 
     audio_path = str(path.resolve())
     text, speaker_segments, seg_data, spk_mode = _transcribe_once(
-        audio_path, language, model, device, spk, volume_gain)
+        audio_path, language, model, device, spk, volume_gain
+    )
 
-    result = {"text": text, "language": language, "model": model,
-              "spk_mode": spk_mode}
+    result = {"text": text, "language": language, "model": model, "spk_mode": spk_mode}
     if speaker_segments:
         result["speaker_segments"] = speaker_segments
     if seg_data:
