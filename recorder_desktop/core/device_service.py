@@ -62,6 +62,8 @@ class DeviceService:
         self._recorder: Any = None
         self._devices: list[Any] = []
         self._files: list[Any] = []
+        self._last_device: Any = None
+        self._wrapped = False
         self._closed = False
 
     # ---------------- loop 生命周期 ----------------
@@ -98,7 +100,55 @@ class DeviceService:
     def _rec(self) -> Any:
         if self._recorder is None:
             self._recorder = self._factory()
+            self._wrap_disconnect(self._recorder)
         return self._recorder
+
+    def _wrap_disconnect(self, rec: Any) -> None:
+        """设备断开（保存/删除后固件会主动断）时同步 UI 状态。"""
+        if self._wrapped:
+            return
+        transport = getattr(rec, "transport", None)
+        if transport is None:
+            return
+        self._wrapped = True
+        prev = getattr(transport, "on_disconnect", None)
+
+        def _on_disconnect() -> None:
+            try:
+                if prev is not None:
+                    prev()
+            finally:
+                log.info("BLE 连接断开")
+                self.on_log("设备连接已断开")
+                self.on_disconnected("设备已断开")
+
+        transport.on_disconnect = _on_disconnect
+
+    async def _ensure_connected(self) -> bool:
+        """设备在保存/删除后主动断开时，尝试自动重连一次。"""
+        rec = self._rec()
+        if getattr(rec, "is_connected", False):
+            return True
+        if self._last_device is None:
+            return False
+        self.on_log("设备在保存后断开，尝试自动重连…")
+        try:
+            await rec.pair(self._last_device)
+        except Exception as exc:  # noqa: BLE001
+            self.on_log(f"重连配对未完成（继续尝试）：{exc}")
+        try:
+            await rec.connect(self._last_device, quick=True)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("BLE 自动重连失败：%s", exc)
+            self.on_error(f"自动重连失败：{exc}")
+            return False
+        log.info("BLE 自动重连成功")
+        self.on_log("已自动重连")
+        try:
+            await self._query_info()
+        except Exception:  # noqa: BLE001
+            pass
+        return True
 
     def _submit(self, coro: Any, done: Optional[Callable[[Any], None]] = None,
                 desc: str = "") -> None:
@@ -130,6 +180,7 @@ class DeviceService:
         devices = await self._rec().scan(timeout)
         self._devices = list(devices)
         infos = [DeviceInfo(getattr(d, "name", "") or "", getattr(d, "address", "")) for d in self._devices]
+        log.info("BLE 扫描到 %d 个设备", len(infos))
         self.on_devices(infos)
 
     def connect(self, index: int) -> None:
@@ -141,12 +192,14 @@ class DeviceService:
 
     async def _connect(self, index: int) -> None:
         dev = self._devices[index]
+        self._last_device = dev
         rec = self._rec()
         try:
             await rec.pair(dev)
         except Exception as exc:  # noqa: BLE001
             self.on_log(f"配对未完成（继续尝试连接）：{exc}")
         await rec.connect(dev, quick=True)
+        log.info("BLE 已连接：%s", getattr(dev, "address", ""))
         self.on_connected(DeviceInfo(getattr(dev, "name", "") or "", getattr(dev, "address", "")))
         await self._query_info()
         await self._load_files()
@@ -174,6 +227,7 @@ class DeviceService:
 
     async def _load_files(self) -> None:
         files = await self._rec().get_file_list()
+        log.info("BLE 文件列表：%d 个", len(files))
         self._files = list(files)
         self.on_files([FileInfo(f.name, f.size, f.duration) for f in self._files])
 
@@ -188,9 +242,20 @@ class DeviceService:
             entry = self._files[i]
             rec.on_progress = lambda done, total, n=entry.name: self.on_progress(n, done, total)
             result = await rec.download(entry)
+            log.info("BLE 已下载：%s", result.path or result.filename)
             self.on_downloaded(str(result.path or result.filename))
         rec.on_progress = None
-        await self._load_files()
+        await self._refresh_after_mutation()
+
+    async def _refresh_after_mutation(self) -> None:
+        try:
+            if not getattr(self._rec(), "is_connected", False):
+                if not await self._ensure_connected():
+                    return
+            await self._load_files()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("刷新文件列表失败：%s", exc)
+            self.on_error(f"刷新列表失败：{exc}")
 
     def delete(self, indices: list[int]) -> None:
         self._submit(self._delete(indices), desc="delete")
@@ -202,5 +267,6 @@ class DeviceService:
                 continue
             entry = self._files[i]
             await rec.delete_file(entry)
+            log.info("BLE 已删除：%s", entry.name)
             self.on_deleted(entry.name)
-        await self._load_files()
+        await self._refresh_after_mutation()

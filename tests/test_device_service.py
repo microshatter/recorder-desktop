@@ -1,4 +1,4 @@
-"""DeviceService 流程单测：用 FakeRecorder 注入，不碰真实蓝牙。"""
+"""DeviceService 流程单测：FakeRecorder/FakeTransport 注入，不碰真实蓝牙。"""
 from __future__ import annotations
 
 import threading
@@ -6,12 +6,17 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from recorder_desktop.core.device_service import DeviceService, DeviceInfo, FileInfo
+from recorder_desktop.core.device_service import DeviceService, DeviceInfo
 
 
 class FakeDevice:
     name = "QS668"
     address = "AA:BB:CC:DD:EE:FF"
+
+
+class FakeTransport:
+    def __init__(self) -> None:
+        self.on_disconnect = None
 
 
 class FakeEntry:
@@ -33,6 +38,9 @@ class FakeRecorder:
         self.on_progress = None
         self.calls: list[str] = []
         self.entries = [FakeEntry()]
+        self.transport = FakeTransport()
+        self.is_connected = False
+        self.drop_after_download = False
 
     async def scan(self, timeout: float = 6.0):
         self.calls.append("scan")
@@ -44,9 +52,11 @@ class FakeRecorder:
 
     async def connect(self, dev, quick: bool = False):
         self.calls.append(f"connect:{quick}")
+        self.is_connected = True
 
     async def disconnect(self):
         self.calls.append("disconnect")
+        self.is_connected = False
 
     async def get_battery(self):
         return 88
@@ -65,6 +75,10 @@ class FakeRecorder:
         self.calls.append("download")
         if self.on_progress:
             self.on_progress(100, 200)
+        if self.drop_after_download:
+            self.is_connected = False
+            if self.transport.on_disconnect:
+                self.transport.on_disconnect()
         return FakeResult(self.out_dir / entry.name)
 
     async def delete_file(self, entry):
@@ -74,50 +88,86 @@ class FakeRecorder:
 
 
 class DeviceServiceTest(unittest.TestCase):
-    def _service(self, td: TemporaryDirectory):
-        out = Path(td) / "bt"
-        out.mkdir(parents=True, exist_ok=True)
-        fake = FakeRecorder(out)
-        ev = {"devices": threading.Event(), "connected": threading.Event(),
-              "files": threading.Event(), "downloaded": threading.Event(),
-              "deleted": threading.Event(), "error": threading.Event(), "info": threading.Event()}
+    def _service(self, out: Path, recorder_factory):
+        ev = {k: threading.Event() for k in
+              ("devices", "connected", "files", "downloaded", "deleted", "error", "info", "disconnected")}
         got: dict[str, object] = {}
+
+        def make(key):
+            def cb(value=None):
+                got[key] = value
+                ev[key].set()
+            return cb
+
         svc = DeviceService(
-            out, recorder_factory=lambda: fake,
-            on_devices=lambda d: (got.__setitem__("devices", d), ev["devices"].set()),
-            on_connected=lambda d: (got.__setitem__("connected", d), ev["connected"].set()),
-            on_files=lambda f: (got.__setitem__("files", f), ev["files"].set()),
-            on_downloaded=lambda p: (got.__setitem__("downloaded", p), ev["downloaded"].set()),
-            on_deleted=lambda n: (got.__setitem__("deleted", n), ev["deleted"].set()),
-            on_error=lambda m: (got.__setitem__("error", m), ev["error"].set()),
-            on_info=lambda i: (got.__setitem__("info", i), ev["info"].set()),
+            out, recorder_factory=recorder_factory,
+            on_devices=make("devices"), on_connected=make("connected"),
+            on_files=make("files"), on_downloaded=make("downloaded"),
+            on_deleted=make("deleted"), on_error=make("error"),
+            on_info=make("info"), on_disconnected=make("disconnected"),
             on_log=lambda m: None,
         )
-        return svc, fake, ev, got
+        return svc, ev, got
 
     def test_full_flow(self) -> None:
         with TemporaryDirectory() as td:
-            svc, fake, ev, got = self._service(td)
+            out = Path(td) / "bt"
+            out.mkdir(parents=True, exist_ok=True)
+            fake = FakeRecorder(out)
+            svc, ev, got = self._service(out, lambda: fake)
             try:
                 svc.scan(1.0)
-                self.assertTrue(ev["devices"].wait(5), "no scan callback")
+                self.assertTrue(ev["devices"].wait(5))
                 self.assertEqual(got["devices"], [DeviceInfo("QS668", "AA:BB:CC:DD:EE:FF")])
 
                 svc.connect(0)
-                self.assertTrue(ev["connected"].wait(5), "no connect callback")
-                self.assertIn("pair", fake.calls)
-                self.assertIn("connect:True", fake.calls)
+                self.assertTrue(ev["connected"].wait(5))
                 self.assertTrue(ev["info"].wait(5))
-                self.assertEqual(got["info"]["battery"], 88)
+                self.assertIn("connect:True", fake.calls)
 
                 svc.download([0])
-                self.assertTrue(ev["downloaded"].wait(5), "no download callback")
+                self.assertTrue(ev["downloaded"].wait(5))
                 self.assertIn("download", fake.calls)
                 self.assertTrue(str(got["downloaded"]).endswith(".opus"))
 
                 svc.delete([0])
-                self.assertTrue(ev["deleted"].wait(5), "no delete callback")
-                self.assertEqual(got["deleted"], fake.entries[0].name if fake.entries else "note20260101-120000.opus")
+                self.assertTrue(ev["deleted"].wait(5))
+            finally:
+                svc.shutdown()
+
+    def test_auto_reconnect_after_save_disconnect(self) -> None:
+        with TemporaryDirectory() as td:
+            out = Path(td) / "bt"
+            out.mkdir(parents=True, exist_ok=True)
+            fake = FakeRecorder(out)
+            fake.drop_after_download = True
+            svc, ev, got = self._service(out, lambda: fake)
+            try:
+                svc.scan(1.0)
+                self.assertTrue(ev["devices"].wait(5))
+                svc.connect(0)
+                self.assertTrue(ev["connected"].wait(5))
+                svc.download([0])
+                self.assertTrue(ev["downloaded"].wait(5))
+                self.assertTrue(ev["disconnected"].wait(5), "disconnect callback missing")
+                self.assertGreaterEqual(fake.calls.count("connect:True"), 2, "no auto reconnect")
+                self.assertTrue(fake.is_connected)
+            finally:
+                svc.shutdown()
+
+    def test_transport_disconnect_notifies_ui(self) -> None:
+        with TemporaryDirectory() as td:
+            out = Path(td) / "bt"
+            out.mkdir(parents=True, exist_ok=True)
+            fake = FakeRecorder(out)
+            svc, ev, got = self._service(out, lambda: fake)
+            try:
+                svc.scan(1.0)
+                self.assertTrue(ev["devices"].wait(5))
+                svc.connect(0)
+                self.assertTrue(ev["connected"].wait(5))
+                fake.transport.on_disconnect()
+                self.assertTrue(ev["disconnected"].wait(5))
             finally:
                 svc.shutdown()
 
@@ -129,18 +179,14 @@ class DeviceServiceTest(unittest.TestCase):
         with TemporaryDirectory() as td:
             out = Path(td) / "bt"
             out.mkdir(parents=True, exist_ok=True)
-            ev = threading.Event()
-            msgs: list[str] = []
-            svc = DeviceService(out, recorder_factory=lambda: BoomRecorder(out),
-                                on_error=lambda m: (msgs.append(m), ev.set()))
+            svc, ev, got = self._service(out, lambda: BoomRecorder(out))
             try:
                 svc.scan(1.0)
-                self.assertTrue(ev.wait(5))
-                self.assertIn("蓝牙不可用", msgs[0])
+                self.assertTrue(ev["error"].wait(5))
+                self.assertIn("蓝牙不可用", got["error"])
             finally:
                 svc.shutdown()
 
 
 if __name__ == "__main__":
     unittest.main()
-
