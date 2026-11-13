@@ -1,0 +1,12 @@
+[project]
+name = "recorder-desktop-pyside"
+version = "0.1.0"
+description = "QS668/CB08 录音卡桌面助手：USB 自动导入 + 本地转写 + 安全删除（PySide6）"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pyside6>=6.12.0",
+    "bleak>=3.1",
+    "funasr-onnx>=0.4.0",
+    "pydub>=0.25.0",
+]
