@@ -64,6 +64,8 @@ class DeviceService:
         self._files: list[Any] = []
         self._last_device: Any = None
         self._wrapped = False
+        self._reconnect_attempts = 3
+        self._reconnect_delay = 1.0
         self._closed = False
 
     # ---------------- loop 生命周期 ----------------
@@ -132,23 +134,31 @@ class DeviceService:
         if self._last_device is None:
             return False
         self.on_log("设备在保存后断开，尝试自动重连…")
-        try:
-            await rec.pair(self._last_device)
-        except Exception as exc:  # noqa: BLE001
-            self.on_log(f"重连配对未完成（继续尝试）：{exc}")
-        try:
-            await rec.connect(self._last_device, quick=True)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("BLE 自动重连失败：%s", exc)
-            self.on_error(f"自动重连失败：{exc}")
-            return False
-        log.info("BLE 自动重连成功")
-        self.on_log("已自动重连")
-        try:
-            await self._query_info()
-        except Exception:  # noqa: BLE001
-            pass
-        return True
+        last_err: Exception | None = None
+        for attempt in range(1, self._reconnect_attempts + 1):
+            try:
+                await rec.pair(self._last_device)
+            except Exception as exc:  # noqa: BLE001
+                self.on_log(f"重连配对未完成（继续尝试）：{exc}")
+            try:
+                await rec.connect(self._last_device, quick=True)
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                log.warning("BLE 自动重连第 %d/%d 次失败：%s",
+                            attempt, self._reconnect_attempts, exc)
+                if attempt < self._reconnect_attempts:
+                    await asyncio.sleep(self._reconnect_delay)
+                continue
+            log.info("BLE 自动重连成功（第 %d 次）", attempt)
+            self.on_log("已自动重连")
+            try:
+                await self._query_info()
+            except Exception:  # noqa: BLE001
+                pass
+            return True
+        log.warning("BLE 自动重连失败：%s", last_err)
+        self.on_error(f"自动重连失败：{last_err}")
+        return False
 
     def _submit(self, coro: Any, done: Optional[Callable[[Any], None]] = None,
                 desc: str = "") -> None:

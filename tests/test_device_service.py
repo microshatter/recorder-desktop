@@ -42,6 +42,7 @@ class FakeRecorder:
         self.transport = FakeTransport()
         self.is_connected = False
         self.drop_after_download = False
+        self.connect_failures = 0
 
     async def scan(self, timeout: float = 6.0):
         self.calls.append("scan")
@@ -53,6 +54,9 @@ class FakeRecorder:
 
     async def connect(self, dev, quick: bool = False):
         self.calls.append(f"connect:{quick}")
+        if self.connect_failures > 0:
+            self.connect_failures -= 1
+            raise RuntimeError("connect timeout")
         self.is_connected = True
 
     async def disconnect(self):
@@ -108,6 +112,7 @@ class DeviceServiceTest(unittest.TestCase):
             on_info=make("info"), on_disconnected=make("disconnected"),
             on_log=lambda m: None,
         )
+        svc._reconnect_delay = 0.01
         return svc, ev, got
 
     def test_full_flow(self) -> None:
@@ -167,11 +172,30 @@ class DeviceServiceTest(unittest.TestCase):
                 self.assertTrue(ev["devices"].wait(5))
                 svc.connect(0)
                 self.assertTrue(ev["connected"].wait(5))
-                # 设备空闲掉线后，下一个下载操作应先自动重连
                 fake.is_connected = False
                 svc.download([0])
                 self.assertTrue(ev["downloaded"].wait(5))
                 self.assertGreaterEqual(fake.calls.count("connect:True"), 2)
+            finally:
+                svc.shutdown()
+
+    def test_reconnect_retries_transient_timeout(self) -> None:
+        with TemporaryDirectory() as td:
+            out = Path(td) / "bt"
+            out.mkdir(parents=True, exist_ok=True)
+            fake = FakeRecorder(out)
+            svc, ev, got = self._service(out, lambda: fake)
+            try:
+                svc.scan(1.0)
+                self.assertTrue(ev["devices"].wait(5))
+                svc.connect(0)
+                self.assertTrue(ev["connected"].wait(5))
+                fake.is_connected = False
+                fake.connect_failures = 1  # 第一次重连超时，第二次成功
+                svc.download([0])
+                self.assertTrue(ev["downloaded"].wait(5))
+                self.assertTrue(fake.is_connected)
+                self.assertGreaterEqual(fake.calls.count("connect:True"), 3)
             finally:
                 svc.shutdown()
 
@@ -186,7 +210,6 @@ class DeviceServiceTest(unittest.TestCase):
                 self.assertTrue(ev["devices"].wait(5))
                 svc.connect(0)
                 self.assertTrue(ev["connected"].wait(5))
-                # 同基名已存在：应跳过下载
                 (out / "note20260101-120000.opus").write_bytes(b"x")
                 svc.download([0])
                 time.sleep(0.6)
