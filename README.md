@@ -14,7 +14,7 @@ QS668 / CB08 录音卡的 Windows 桌面应用（PySide6）：**USB 接入自动
 - 干跑模式：只识别不动作，便于先验证
 - 任务表持久化（`%LOCALAPPDATA%\RecorderDesktop\state\tasks.json`），重启可继续/查看
 - 托盘常驻、日志滚动（`%LOCALAPPDATA%\RecorderDesktop\logs\app.log`）
-- **界面多语言**：US English / 简体中文 / 日本語，设置页即时切换（无需重启）；15 项单测含三语 key/占位符完整性校验
+- **界面多语言**：US English / 简体中文 / 日本語，设置页即时切换（无需重启）；17 项单测含三语 key/占位符完整性与 BLE 服务流程
 
 ## 环境与运行
 
@@ -27,6 +27,14 @@ uv run python main.py
 ```
 
 首次转写时自动下载 SenseVoiceSmall ONNX 模型（约 230 MiB）到设置中的"模型缓存目录"（默认 `D:/.cache/modelscope/hub`，避免占满 C 盘）。原始 40B Opus 解码依赖 `ffmpeg`（需在 PATH；本机已装）。
+
+## 蓝牙（BLE）模式
+
+设置页相邻的 **“设备（蓝牙）”** 页提供：扫描（自动过滤 AE20 服务/QS668/CB08 名称）、连接/断开、读取电量/存储/版本、文件列表、按所选下载或删除（删除需二次确认）。
+
+- 下载目录：档案目录下的 t/；删除走协议格式 B（只在 BLE 连接下）。
+- 依赖 leak + Windows 蓝牙适配器；设备需开机并广播。下载/删除失败不影响本地录音与 USB 自动导入。
+- 实现：core/ble.py、core/device.py（MIT 上游）+ core/device_service.py（后台 asyncio 循环桥接 Qt）。
 
 ## 使用流程
 

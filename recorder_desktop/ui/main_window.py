@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QSpinBox,
     QTableWidget,
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import i18n
+from ..core.device_service import DeviceService
 from ..core.pipeline import AutoPipeline, TaskRecord, TaskStore
 from ..core.transcribe import LocalAsr
 from ..i18n import tr
@@ -92,10 +94,45 @@ class PipelineWorker(QObject):
 
 
 class MainWindow(QMainWindow):
+    devices_found = Signal(object)
+    ble_log = Signal(str)
+    ble_connected = Signal(str)
+    ble_disconnected = Signal(str)
+    ble_files = Signal(object)
+    ble_progress = Signal(str, int, int)
+    ble_downloaded = Signal(str)
+    ble_deleted = Signal(str)
+    ble_error = Signal(str)
+    ble_info = Signal(object)
+
     def __init__(self, settings: AppSettings):
         super().__init__()
         self.settings = settings
         self.settings.ensure_dirs()
+        self.device_service = DeviceService(
+            self.settings.archive_path / "bt",
+            on_log=lambda m: self.ble_log.emit(m),
+            on_devices=lambda d: self.devices_found.emit(d),
+            on_connected=lambda d: self.ble_connected.emit(f"{d.name} ({d.address})"),
+            on_disconnected=lambda m: self.ble_disconnected.emit(m),
+            on_files=lambda f: self.ble_files.emit(f),
+            on_progress=lambda n, done, total: self.ble_progress.emit(n, done, total),
+            on_downloaded=lambda path: self.ble_downloaded.emit(path),
+            on_deleted=lambda name: self.ble_deleted.emit(name),
+            on_error=lambda m: self.ble_error.emit(m),
+            on_info=lambda i: self.ble_info.emit(i),
+        )
+        for sig, slot in ((self.devices_found, self._on_ble_devices),
+                          (self.ble_log, self._append_log),
+                          (self.ble_connected, self._on_ble_connected),
+                          (self.ble_disconnected, self._on_ble_disconnected),
+                          (self.ble_files, self._on_ble_files),
+                          (self.ble_progress, self._on_ble_progress),
+                          (self.ble_downloaded, self._on_ble_downloaded),
+                          (self.ble_deleted, self._on_ble_deleted),
+                          (self.ble_error, self._on_ble_error),
+                          (self.ble_info, self._on_ble_info)):
+            sig.connect(slot)
         self._log_lines: list[str] = []
         self._thread: QThread | None = None
         self._worker: PipelineWorker | None = None
@@ -139,6 +176,7 @@ class MainWindow(QMainWindow):
         self.resize(1080, 720)
         tabs = QTabWidget(self)
         tabs.addTab(self._build_import_tab(), tr("tab_auto"))
+        tabs.addTab(self._build_ble_tab(), tr("tab_ble"))
         tabs.addTab(self._build_settings_tab(), tr("tab_settings"))
         tabs.addTab(self._build_log_tab(), tr("tab_log"))
         self.setCentralWidget(tabs)
@@ -389,6 +427,158 @@ class MainWindow(QMainWindow):
         from PySide6.QtGui import QDesktopServices
 
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    # ---------------- 蓝牙（BLE） ----------------
+    def _build_ble_tab(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        row = QHBoxLayout()
+        self.ble_status = QLabel(tr("ble_status_idle"))
+        self.ble_status.setMinimumWidth(220)
+        btn_scan = QPushButton(tr("ble_scan"))
+        btn_scan.clicked.connect(self._ble_scan)
+        self.ble_combo = QComboBox()
+        self.ble_combo.setMinimumWidth(240)
+        btn_conn = QPushButton(tr("ble_connect"))
+        btn_conn.clicked.connect(self._ble_connect)
+        btn_disc = QPushButton(tr("ble_disconnect"))
+        btn_disc.clicked.connect(self._ble_disconnect)
+        btn_refresh = QPushButton(tr("ble_refresh"))
+        btn_refresh.clicked.connect(self._ble_refresh)
+        row.addWidget(self.ble_status, 1)
+        row.addWidget(btn_scan)
+        row.addWidget(self.ble_combo)
+        row.addWidget(btn_conn)
+        row.addWidget(btn_disc)
+        row.addWidget(btn_refresh)
+        v.addLayout(row)
+
+        self.ble_info = QLabel("")
+        v.addWidget(self.ble_info)
+
+        self.ble_table = QTableWidget(0, 3)
+        self.ble_table.setHorizontalHeaderLabels(
+            [tr("ble_col_name"), tr("ble_col_size"), tr("ble_col_duration")])
+        self.ble_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.ble_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.ble_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        self.ble_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.ble_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        v.addWidget(self.ble_table, 1)
+
+        row2 = QHBoxLayout()
+        btn_dl = QPushButton(tr("ble_download_sel"))
+        btn_dl.clicked.connect(self._ble_download)
+        btn_del = QPushButton(tr("ble_delete_sel"))
+        btn_del.clicked.connect(self._ble_delete)
+        self.ble_progress = QProgressBar()
+        self.ble_progress.setRange(0, 100)
+        self.ble_progress.setValue(0)
+        row2.addWidget(btn_dl)
+        row2.addWidget(btn_del)
+        row2.addWidget(self.ble_progress, 1)
+        v.addLayout(row2)
+
+        note = QLabel(tr("ble_note"))
+        note.setWordWrap(True)
+        v.addWidget(note)
+        self._ble_files = []
+        return w
+
+    def _ble_selected_rows(self) -> list[int]:
+        return sorted({i.row() for i in self.ble_table.selectedIndexes()})
+
+    @Slot()
+    def _ble_scan(self) -> None:
+        self.ble_status.setText(tr("ble_scanning"))
+        self.device_service.scan(6.0)
+
+    @Slot()
+    def _ble_connect(self) -> None:
+        self.device_service.connect(self.ble_combo.currentIndex())
+
+    @Slot()
+    def _ble_disconnect(self) -> None:
+        self.device_service.disconnect()
+
+    @Slot()
+    def _ble_refresh(self) -> None:
+        self.device_service.list_files()
+
+    def _on_ble_devices(self, infos) -> None:
+        self.ble_combo.clear()
+        for d in infos:
+            self.ble_combo.addItem(f"{d.name} ({d.address})")
+        if not infos:
+            self.ble_status.setText(tr("ble_device_none"))
+        self._append_log(f"BLE 扫描到 {len(infos)} 个设备")
+
+    def _on_ble_connected(self, text: str) -> None:
+        self.ble_status.setText(tr("ble_connected"))
+        self._append_log(f"BLE {tr('ble_connected')}: {text}")
+
+    def _on_ble_disconnected(self, text: str) -> None:
+        self.ble_status.setText(tr("ble_disconnected"))
+        self._append_log(f"BLE {text}")
+
+    def _on_ble_info(self, info) -> None:
+        def fmt(v):
+            if isinstance(v, (list, tuple)) and len(v) == 2:
+                try:
+                    return f"{self._fmt(int(v[0]))}/{self._fmt(int(v[1]))}"
+                except (TypeError, ValueError):
+                    return str(v)
+            return str(v)
+
+        parts = [f"{tr('ble_battery')}: {info.get('battery')}",
+                 f"{tr('ble_capacity')}: {fmt(info.get('capacity'))}",
+                 f"{tr('ble_version')}: {info.get('version')}"]
+        self.ble_info.setText("  |  ".join(parts))
+
+    def _on_ble_files(self, files) -> None:
+        self._ble_files = list(files)
+        self.ble_table.setRowCount(0)
+        for f in files:
+            row = self.ble_table.rowCount()
+            self.ble_table.insertRow(row)
+            self.ble_table.setItem(row, 0, QTableWidgetItem(f.name))
+            self.ble_table.setItem(row, 1, QTableWidgetItem(self._fmt(f.size)))
+            self.ble_table.setItem(row, 2, QTableWidgetItem(f"{f.duration}s"))
+        self._append_log(f"BLE 列表：{len(files)} 个文件")
+
+    def _on_ble_progress(self, name: str, done: int, total: int) -> None:
+        self.ble_progress.setValue(int(done * 100 / total) if total else 0)
+        self.ble_status.setText(f"{name} {done}/{total}")
+
+    def _on_ble_downloaded(self, path: str) -> None:
+        self.ble_progress.setValue(100)
+        self._append_log(f"{tr('ble_downloaded')}: {path}")
+
+    def _on_ble_deleted(self, name: str) -> None:
+        self._append_log(f"{tr('ble_deleted')}: {name}")
+
+    def _on_ble_error(self, msg: str) -> None:
+        self._append_log(f"BLE 错误：{msg}")
+        self.ble_status.setText(msg[:80])
+
+    @Slot()
+    def _ble_download(self) -> None:
+        rows = self._ble_selected_rows()
+        if not rows:
+            return
+        self.ble_progress.setValue(0)
+        self.device_service.download(rows)
+
+    @Slot()
+    def _ble_delete(self) -> None:
+        rows = self._ble_selected_rows()
+        if not rows:
+            return
+        ok = QMessageBox.question(self, tr("ble_confirm_delete_title"),
+                                  tr("ble_confirm_delete_body"),
+                                  QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ok == QMessageBox.Yes:
+            self.device_service.delete(rows)
 
     # ---------------- tray / close ----------------
     def _make_tray(self) -> None:
