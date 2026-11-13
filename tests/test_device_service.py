@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -152,6 +153,44 @@ class DeviceServiceTest(unittest.TestCase):
                 self.assertTrue(ev["disconnected"].wait(5), "disconnect callback missing")
                 self.assertGreaterEqual(fake.calls.count("connect:True"), 2, "no auto reconnect")
                 self.assertTrue(fake.is_connected)
+            finally:
+                svc.shutdown()
+
+    def test_preop_reconnect_when_device_slept(self) -> None:
+        with TemporaryDirectory() as td:
+            out = Path(td) / "bt"
+            out.mkdir(parents=True, exist_ok=True)
+            fake = FakeRecorder(out)
+            svc, ev, got = self._service(out, lambda: fake)
+            try:
+                svc.scan(1.0)
+                self.assertTrue(ev["devices"].wait(5))
+                svc.connect(0)
+                self.assertTrue(ev["connected"].wait(5))
+                # 设备空闲掉线后，下一个下载操作应先自动重连
+                fake.is_connected = False
+                svc.download([0])
+                self.assertTrue(ev["downloaded"].wait(5))
+                self.assertGreaterEqual(fake.calls.count("connect:True"), 2)
+            finally:
+                svc.shutdown()
+
+    def test_skip_already_downloaded(self) -> None:
+        with TemporaryDirectory() as td:
+            out = Path(td) / "bt"
+            out.mkdir(parents=True, exist_ok=True)
+            fake = FakeRecorder(out)
+            svc, ev, got = self._service(out, lambda: fake)
+            try:
+                svc.scan(1.0)
+                self.assertTrue(ev["devices"].wait(5))
+                svc.connect(0)
+                self.assertTrue(ev["connected"].wait(5))
+                # 同基名已存在：应跳过下载
+                (out / "note20260101-120000.opus").write_bytes(b"x")
+                svc.download([0])
+                time.sleep(0.6)
+                self.assertNotIn("download", fake.calls)
             finally:
                 svc.shutdown()
 

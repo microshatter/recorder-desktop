@@ -226,25 +226,67 @@ class DeviceService:
         self._submit(self._load_files(), desc="list")
 
     async def _load_files(self) -> None:
-        files = await self._rec().get_file_list()
+        rec = self._rec()
+        if not getattr(rec, "is_connected", False):
+            if not await self._ensure_connected():
+                self.on_error("设备未连接，无法刷新列表")
+                return
+        files = await rec.get_file_list()
         log.info("BLE 文件列表：%d 个", len(files))
         self._files = list(files)
         self.on_files([FileInfo(f.name, f.size, f.duration) for f in self._files])
+
+    def _already_downloaded(self, entry: Any) -> bool:
+        base = str(getattr(entry, "name", "")).rstrip(".")
+        for ext in (".opus", ".wav", ".mp3"):
+            if base.lower().endswith(ext):
+                base = base[: -len(ext)]
+                break
+        if not base:
+            return False
+        out = Path(self.output_dir)
+        if not out.exists():
+            return False
+        for f in out.iterdir():
+            if f.is_file() and f.stem.startswith(base):
+                return True
+        return False
 
     def download(self, indices: list[int]) -> None:
         self._submit(self._download(indices), desc="download")
 
     async def _download(self, indices: list[int]) -> None:
         rec = self._rec()
+        if not getattr(rec, "is_connected", False):
+            if not await self._ensure_connected():
+                self.on_error("设备未连接，无法下载")
+                return
+        skipped = 0
         for i in indices:
             if not (0 <= i < len(self._files)):
                 continue
             entry = self._files[i]
+            if self._already_downloaded(entry):
+                skipped += 1
+                log.info("BLE 跳过（已存在）：%s", entry.name)
+                self.on_log(f"已存在，跳过：{entry.name}")
+                continue
             rec.on_progress = lambda done, total, n=entry.name: self.on_progress(n, done, total)
-            result = await rec.download(entry)
+            try:
+                result = await rec.download(entry)
+            except Exception as exc:  # noqa: BLE001
+                if getattr(rec, "is_connected", False):
+                    raise
+                log.warning("BLE 下载中断（%s），尝试重连后重试一次", exc)
+                self.on_log("下载中断，尝试重连后重试一次…")
+                if not await self._ensure_connected():
+                    raise
+                result = await rec.download(entry)
             log.info("BLE 已下载：%s", result.path or result.filename)
             self.on_downloaded(str(result.path or result.filename))
         rec.on_progress = None
+        if skipped:
+            log.info("BLE 本次跳过 %d 个已下载文件", skipped)
         await self._refresh_after_mutation()
 
     async def _refresh_after_mutation(self) -> None:
@@ -262,6 +304,10 @@ class DeviceService:
 
     async def _delete(self, indices: list[int]) -> None:
         rec = self._rec()
+        if not getattr(rec, "is_connected", False):
+            if not await self._ensure_connected():
+                self.on_error("设备未连接，无法删除")
+                return
         for i in indices:
             if not (0 <= i < len(self._files)):
                 continue
