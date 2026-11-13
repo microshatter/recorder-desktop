@@ -13,7 +13,8 @@ QS668 / CB08 录音卡的 Windows 桌面应用（PySide6）：**USB 接入自动
 - 安全删除：**默认关闭**；仅在"复制+校验+转写成功且文本非空"后，才删除卡内原文件（可勾选启用）
 - 干跑模式：只识别不动作，便于先验证
 - 任务表持久化（`%LOCALAPPDATA%\RecorderDesktop\state\tasks.json`），重启可继续/查看
-- 托盘常驻、日志滚动（`%LOCALAPPDATA%\RecorderDesktop\logs\app.log`）
+- 托盘常驻；日志用 **loguru** 统一后端（2 MB 滚动、保留 3 份、UTF-8；接管标准库 logging）
+  - `%LOCALAPPDATA%\RecorderDesktop\logs\app.log`
 - **界面多语言**：US English / 简体中文 / 日本語，设置页即时切换（无需重启）；17 项单测含三语 key/占位符完整性与 BLE 服务流程
 
 ## 环境与运行
