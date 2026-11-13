@@ -604,7 +604,9 @@ class Recorder:
             # 每种格式最多 2 次（第 1 次快速、第 2 次更充分等待）
             for attempt in range(2):
                 _t0 = _t.time()
-                await self.abort_download()
+                # 本地优化：没有进行中的导入会话时跳过 abort（否则每删一个文件都白等 ~2.4s）
+                if attempt > 0 or self._dl_active or self._dl_future is not None:
+                    await self.abort_download()
                 self._dl_active = False
                 self._dl_future = None
                 self._cancel_download_idle()
