@@ -5,7 +5,7 @@
 <https://github.com/lomehong/record>，协议作者实现）。
 
 本项目（recorder-desktop-pyside）在此基础上：
-- 新增 PySide6 图形界面、USB 自动发现/导入/安全删除、任务状态机与本地转写流水线；
+- 新增 PySide6 图形界面、USB 自动发现/导入/安全删除、任务状态机、本地转写流水线与蓝牙设备页；
 - 将 ASR 缓存目录改为可配置（默认放 D 盘），不再写死 `~/.cache/modelscope/hub`。
 
 保留上游 MIT 许可证与署名；上游 README/LICENSE 见 NextProto 仓库。
