@@ -1,6 +1,6 @@
 # 第三方代码来源与许可
 
-本目录下的 `asr.py`、`protocol.py`、`crc16.py` 来自开源项目 **NextProto**（作者 uui77，
+本目录下的 `asr.py`、`protocol.py`、`crc16.py`、`ble.py`、`device.py` 来自开源项目 **NextProto**（作者 uui77，
 <https://github.com/uui77/NextProto>，MIT License），其协议实现源自 **record**（作者 lomehong，
 <https://github.com/lomehong/record>，协议作者实现）。
 
