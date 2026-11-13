@@ -453,8 +453,8 @@ class MainWindow(QMainWindow):
         row.addWidget(btn_refresh)
         v.addLayout(row)
 
-        self.ble_info = QLabel("")
-        v.addWidget(self.ble_info)
+        self.ble_info_label = QLabel("")
+        v.addWidget(self.ble_info_label)
 
         self.ble_table = QTableWidget(0, 3)
         self.ble_table.setHorizontalHeaderLabels(
@@ -471,12 +471,12 @@ class MainWindow(QMainWindow):
         btn_dl.clicked.connect(self._ble_download)
         btn_del = QPushButton(tr("ble_delete_sel"))
         btn_del.clicked.connect(self._ble_delete)
-        self.ble_progress = QProgressBar()
-        self.ble_progress.setRange(0, 100)
-        self.ble_progress.setValue(0)
+        self.ble_progress_bar = QProgressBar()
+        self.ble_progress_bar.setRange(0, 100)
+        self.ble_progress_bar.setValue(0)
         row2.addWidget(btn_dl)
         row2.addWidget(btn_del)
-        row2.addWidget(self.ble_progress, 1)
+        row2.addWidget(self.ble_progress_bar, 1)
         v.addLayout(row2)
 
         note = QLabel(tr("ble_note"))
@@ -533,7 +533,7 @@ class MainWindow(QMainWindow):
         parts = [f"{tr('ble_battery')}: {info.get('battery')}",
                  f"{tr('ble_capacity')}: {fmt(info.get('capacity'))}",
                  f"{tr('ble_version')}: {info.get('version')}"]
-        self.ble_info.setText("  |  ".join(parts))
+        self.ble_info_label.setText("  |  ".join(parts))
 
     def _on_ble_files(self, files) -> None:
         self._ble_files = list(files)
@@ -547,11 +547,11 @@ class MainWindow(QMainWindow):
         self._append_log(f"BLE 列表：{len(files)} 个文件")
 
     def _on_ble_progress(self, name: str, done: int, total: int) -> None:
-        self.ble_progress.setValue(int(done * 100 / total) if total else 0)
+        self.ble_progress_bar.setValue(int(done * 100 / total) if total else 0)
         self.ble_status.setText(f"{name} {done}/{total}")
 
     def _on_ble_downloaded(self, path: str) -> None:
-        self.ble_progress.setValue(100)
+        self.ble_progress_bar.setValue(100)
         self._append_log(f"{tr('ble_downloaded')}: {path}")
 
     def _on_ble_deleted(self, name: str) -> None:
@@ -566,7 +566,7 @@ class MainWindow(QMainWindow):
         rows = self._ble_selected_rows()
         if not rows:
             return
-        self.ble_progress.setValue(0)
+        self.ble_progress_bar.setValue(0)
         self.device_service.download(rows)
 
     @Slot()
