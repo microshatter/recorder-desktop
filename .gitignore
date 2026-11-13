@@ -1,6 +1,10 @@
 __pycache__/
 *.py[cod]
-*$py.class.venv/
+*$py.class
+.venv/
 .ruff_cache/
 .pytest_cache/
+dist/
+build/
+*.spec
 
