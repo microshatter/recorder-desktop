@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -96,6 +97,10 @@ class AutoPipeline:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.store = TaskStore(self.state_dir / "tasks.json")
         self._busy = False
+        # Linux 自动挂载限频：没有卡时每 15s 最多试一次，避免每轮轮询都起进程。
+        self.mount_retry_seconds = 15.0
+        self._last_mount_try = 0.0
+        self._mount_warned: set[str] = set()
         self._cleanup_partials()
 
     def _cleanup_partials(self) -> None:
@@ -121,6 +126,28 @@ class AutoPipeline:
     def volumes(self) -> list[usb.CardVolume]:
         return usb.find_card_volumes()
 
+    def volumes_auto(self) -> list[usb.CardVolume]:
+        """先找已挂载的卡；Linux 上找不到时尝试自动挂载可移动设备（限频）。
+
+        Windows 由系统自动分配盘符，不走这里。自动挂载失败只提示一次，
+        避免每轮轮询刷屏。
+        """
+        cards = usb.find_card_volumes()
+        if cards or os.name == "nt":
+            return cards
+        now = time.monotonic()
+        if now - self._last_mount_try < self.mount_retry_seconds:
+            return cards
+        self._last_mount_try = now
+        for attempt in usb.mount_removable_devices():
+            if attempt.ok:
+                self.log(attempt.message)
+                self._mount_warned.discard(attempt.device)
+            elif attempt.device not in self._mount_warned:
+                self._mount_warned.add(attempt.device)
+                self.log(attempt.message)
+        return usb.find_card_volumes()
+
     def _key(self, f: usb.RecordedFile) -> str:
         return f"{f.name}|{f.size}"
 
@@ -130,7 +157,7 @@ class AutoPipeline:
         self._busy = True
         processed = 0
         try:
-            cards = self.volumes()
+            cards = self.volumes_auto()
             if not cards:
                 return 0
             for card in cards:

@@ -103,16 +103,18 @@ class Recorder:
     async def scan(self, timeout: float = 6.0, compat: bool = False):
         return await BleTransport.scan(timeout, compat=compat)
 
-    async def pair(self, device):
+    async def pair(self, device, *, open_settings: bool = True):
         """请求系统级蓝牙配对（录音笔常用 PIN：0000 / 1234）。
 
         返回值：
           True                        配对成功或已处于已配对状态
           False                       后端不支持程序化配对且设置页未弹出
           "settings_opened"           不支持程序化配对，但已自动打开 Windows「添加设备」向导
+
+        open_settings=False 时不会自动打开系统设置页（连接流程用）。
         """
         self._loop = asyncio.get_running_loop()
-        return await self.transport.pair(device)
+        return await self.transport.pair(device, open_settings=open_settings)
 
     async def connect(self, device, *, quick: bool = False) -> None:
         self._loop = asyncio.get_running_loop()

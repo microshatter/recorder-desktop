@@ -1,7 +1,9 @@
 # 录音卡桌面助手（recorder-desktop-pyside）
 
-QS668 / CB08 录音卡的 Windows 桌面应用（PySide6）：**USB 接入自动发现 → 自动复制校验 → 本地转写（同名 `.txt`）→ 可选安全删除卡内文件**。不依赖云端，录音不离开本机。
+QS668 / CB08 录音卡的 Windows / Linux 桌面应用（PySide6）：**USB 接入自动发现 → 自动复制校验 → 本地转写（同名 `.txt`）→ 可选安全删除卡内文件**。不依赖云端，录音不离开本机。
 
+> **平台**：Windows 全功能；Linux 已支持 USB 导入（自动发现 `/run/media/<用户>/<卷标>`，未挂载时用 udisks2 自动挂载），BLE 需 BlueZ 含 2026-03 次要服务发现修复，否则会给出明确诊断。
+>
 > **分支说明**：`older` 分支 = **Python 3.12**，ASR 在主进程内直跑（依赖 numpy 1.26）；`main` 分支 = **Python 3.14**，ASR 改为独立的 3.12 worker 进程。
 
 ## 当前能力
@@ -27,14 +29,14 @@ uv sync            # 首次会装 PySide6 / bleak / funasr-onnx 等
 uv run python main.py
 ```
 
-首次转写时自动下载 SenseVoiceSmall ONNX 模型（约 230 MiB）到设置中的"模型缓存目录"（默认 `D:/.cache/modelscope/hub`，避免占满 C 盘）。原始 40B Opus 解码依赖 `ffmpeg`（需在 PATH；本机已装）。
+首次转写时自动下载 SenseVoiceSmall ONNX 模型（约 230 MiB）到设置中的"模型缓存目录"（Windows 默认 `D:/.cache/modelscope/hub`，D 盘不存在时退回 `%LOCALAPPDATA%`；Linux 默认 `~/.cache/modelscope/hub`，可用 `XDG_CACHE_HOME` 覆盖）。原始 40B Opus 解码依赖 `ffmpeg`（需在 PATH；本机已装）。
 
 ## 蓝牙（BLE）模式
 
 设置页相邻的 **“设备（蓝牙）”** 页提供：扫描（自动过滤 AE20 服务/QS668/CB08 名称）、连接/断开、读取电量/存储/版本、文件列表、按所选下载或删除（删除需二次确认）。
 
-- 下载目录：档案目录下的 t/；删除走协议格式 B（只在 BLE 连接下）。
-- 依赖 leak + Windows 蓝牙适配器；设备需开机并广播。下载/删除失败不影响本地录音与 USB 自动导入。
+- 下载目录：档案目录下的 `bt/`；删除走协议格式 B（只在 BLE 连接下）。
+- 依赖 bleak + 系统蓝牙适配器（Windows 走 WinRT，Linux 走 BlueZ）；设备需开机并广播。下载/删除失败不影响本地录音与 USB 自动导入。
 - 实现：core/ble.py、core/device.py（MIT 上游）+ core/device_service.py（后台 asyncio 循环桥接 Qt）。
 
 ## 使用流程

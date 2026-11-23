@@ -12,6 +12,7 @@ import asyncio
 import logging
 import sys
 import threading
+import time
 import concurrent.futures
 from typing import Any, Awaitable, Callable, List, Optional, TypeVar
 from bleak import BleakClient, BleakScanner
@@ -215,7 +216,66 @@ def _describe_ble_error(exc: Exception) -> str:
         return "未检测到蓝牙适配器。请确认电脑已开启蓝牙功能，或外接蓝牙适配器。"
     if "adapter not found" in msg_lower or "adapter not ready" in msg_lower:
         return "蓝牙适配器未就绪。请打开 Windows 设置中的蓝牙开关后重试。"
+    # 3) 设备要求先配对/加密才能访问 GATT（BlueZ 常见 0x05 Insufficient
+    #    Authentication；WinRT 则是 "Could not pair with device"）
+    if ("insufficient authentication" in msg_lower
+            or "insufficient encryption" in msg_lower
+            or "not authorized" in msg_lower
+            or "not permitted" in msg_lower
+            or "could not pair" in msg_lower
+            or "failure trying to pair" in msg_lower):
+        hint = ("请先完成系统蓝牙配对：点设备页的「配对」按钮；"
+                "录音笔常见 PIN 为 0000 / 1234。")
+        if sys.platform.startswith("linux"):
+            hint += ("也可以在终端执行 `bluetoothctl` → `agent on` → "
+                     "`pair <MAC>` → `trust <MAC>`。")
+        return "设备要求配对/加密后才能访问：" + hint
     return None
+
+
+def _describe_connect_timeout(step: str, elapsed: float, limit: float) -> str:
+    """连接超时的友好提示（按平台给不同的排查建议）。"""
+    step_hint = {
+        "connect": "BLE 连接建立",
+        "get_services": "GATT 服务发现",
+        "service_discovery": "GATT 服务发现",
+        "start_notify(AE22)": "AE22 通知订阅",
+        "start_notify(AE23)": "AE23 通知订阅",
+    }.get(step, step)
+    head = f"蓝牙连接超时（{step_hint} 步骤 {limit:.0f}s 无响应"
+    if elapsed > limit + 1.0:
+        head += f"，实际等待 {elapsed:.0f}s"
+    head += "）。"
+
+    if step == "service_discovery":
+        if sys.platform.startswith("linux"):
+            return head + (
+                "设备已经连上，但 BlueZ 的 GATT 服务发现卡住了：这台录音笔不响应"
+                "「次要服务发现」请求（ATT 0x2801），旧版 BlueZ 会一直等到 ATT "
+                "超时，服务/特征值始终解析不出来。BlueZ 上游已有对应修复"
+                "（skip_secondary / 2s 超时补丁），请升级 bluez 后重试；"
+                "也可以先在 Windows 上使用。"
+            )
+        return head + (
+            "设备已经连上，但 GATT 服务发现没有完成——部分录音笔固件在服务发现"
+            "阶段会掉线或卡死（服务/特征值查不出来，后续订阅自然也做不了）。"
+            "请重试一次；仍失败时可换一台主机或在 Linux 上连接对比，"
+            "也可以在系统蓝牙设置里删除设备后重新配对。"
+        )
+    if sys.platform.startswith("win"):
+        return head + (
+            "这通常表示录音笔还没完成系统配对：Windows「设置 → 蓝牙和其他设备」"
+            "里配一次（常见 PIN 0000 / 1234），或在设备页点「配对」按钮；"
+            "若已配对仍超时，删除设备后重新配对再试。"
+        )
+    if sys.platform.startswith("linux"):
+        return head + (
+            "请确认录音笔已开机且在广播范围内；可在终端执行 "
+            "`bluetoothctl` → `power on` → `agent on` → `scan on`，"
+            "找到设备后 `pair <MAC>` / `trust <MAC>` 完成配对；"
+            "也请检查设备是否已被手机等其他主机占用。"
+        )
+    return head + "请确认录音笔已开机、在范围内，并在系统蓝牙设置中完成配对后重试。"
 
 
 class BleTransport:
@@ -232,6 +292,8 @@ class BleTransport:
 
     CONNECT_TIMEOUT = 12.0       # BLE 连接/订阅显式超时（秒）
     PAIR_TIMEOUT    = 20.0       # 配对超时（秒）：需要用户在系统弹窗里点确认，留久一点。
+    RETRY_BACKOFF   = 2.0        # GATT Unreachable 重试间隔基数（秒）
+    RETRY_WAIT_TIMEOUT = 3.0     # 连接超时后的重试等待基数（秒）
 
     def __init__(self) -> None:
         self._client: Optional[BleakClient] = None
@@ -275,22 +337,24 @@ class BleTransport:
 
     # ============================================================== 连接
 
-    async def pair(self, device) -> bool:
+    async def pair(self, device, *, open_settings: bool = True) -> bool:
         """请求与设备配对（尽力而为）。
 
-        策略（按顺序尝试）：
-          1) 跨平台 bleak client.pair()——通常只有 Linux BlueZ、部分 macOS 会成功；
-             Windows/WinRT 的 bleak pair() 在 0.22 里常抛 NotImplementedError。
-             注意：这一步会真正建立 BLE 连接（pair() 需要一个 GATT 连接上下文），
-             成功后我们会立即 disconnect 并留给上层 3s 冷却再 connect，避免
-             "Could not get GATT services: Unreachable" 设备 bond-reset 瞬时不可达。
-          2) Windows 专属：直接调 WinRT 的 DeviceInformation.Pairing.PairAsync()
-             搭配 RequestedPairingKinds=ConfirmOnly | ProvidePin（Just Works
-             或 4 位 PIN 模式），这是官方文档推荐的程序化配对入口，一般会弹系统
-             级的"确认配对码"/"输入 PIN"对话框，用户点确认即可绑定。
-             **这条路径不需要先 GATT connect，也不会影响后续 connect。**
-          3) 以上都不行：调用 `os.startfile(...)` 帮用户直接打开 Windows
-             「蓝牙和其他设备」设置页。这种 100% 能用，只是用户多点一下。
+        策略（按平台）：
+          1) Windows：直接调 WinRT 的 DeviceInformation.Pairing.PairAsync()
+             搭配 ConfirmOnly | ProvidePin（Just Works 自动接受 / 需要 PIN 时自动
+             填 0000、1234），这是官方推荐的程序化配对入口；不需要先 GATT connect，
+             也不影响后续 connect。
+          2) 其他平台：用 ``BleakClient(device, pair=True)`` 走「配对 + 连接」。
+             bleak 3.x 的 ``client.pair()`` 必须在连接上下文里调用（BlueZ 需要
+             ``_device_path``、WinRT 需要 ``_requester``，都由 connect() 创建），
+             对裸 client 调 pair() 只会抛 AssertionError（消息为空）——这正是旧日志
+             里「bleak.pair() 非致命失败（进入兜底）：」后面空白的原因。
+             配对成功后立即 disconnect，bond 由系统保存。
+          3) Windows 上程序化配对不可用：打开系统蓝牙设置页让用户手动配对。
+
+        参数 open_settings=False 时不会自动弹出系统设置页（"连接"流程用来
+        先试一次程序化配对，失败就直接继续连接，避免打断用户）。
 
         返回 True/"settings_opened"/False 见 device.py.Recorder.pair 的 docstring。
         """
@@ -301,55 +365,54 @@ class BleTransport:
             self._caller_loop = None
 
         _self = self   # 闭包里避免直接写 self 引起歧义
-        PAIR_TIMEOUT = self.PAIR_TIMEOUT
         addr = getattr(device, "address", str(device))
 
         def factory():
             async def _do():
                 import asyncio as _aio
-                need_cool_down = False
 
-                # Step 1: Windows 优先 WinRT 专属配对
                 if sys.platform.startswith("win"):
-                    paired_winrt = await _self._pair_via_winrt(addr, timeout=PAIR_TIMEOUT)
-                    if paired_winrt is True:
-                        logger.info("WinRT 配对成功（无 GATT 连接干扰）")
+                    # Step 1: Windows 优先 WinRT 专属配对（不占 GATT 连接）
+                    paired = await _self._pair_via_winrt(
+                        addr, timeout=_self.PAIR_TIMEOUT)
+                    if paired is True:
+                        logger.info("WinRT 配对成功（无需 GATT 连接）")
                         return True
-                    if paired_winrt == "timed_out":
+                    if paired == "timed_out":
                         raise RuntimeError(
-                            f"配对等待超时（{PAIR_TIMEOUT:.0f}s）：请在系统弹出的配对对话框中"
-                            f"确认（录音笔常见 PIN：0000 / 1234），再重试。"
+                            f"配对等待超时（{_self.PAIR_TIMEOUT:.0f}s）：请在系统弹出的"
+                            "配对对话框中确认（录音笔常见 PIN：0000 / 1234），再重试。"
                         )
+                    # Step 2: 兜底——打开 Windows 蓝牙设置页（可选）
+                    if open_settings:
+                        _self._launch_windows_bluetooth_settings(addr)
+                        return "settings_opened"
+                    logger.info("程序化配对不可用；先跳过，继续尝试直接连接")
+                    return False
 
-                # Step 2: 跨平台 bleak pair()（会建立临时 GATT 连接）
-                client = BleakClient(device)
+                # Step 1: 非 Windows —— bleak 3.x 的 pair() 依赖连接上下文，
+                # 必须用 pair=True 让后端在 connect() 内部先配对再连接。
+                client = BleakClient(device, pair=True)
                 try:
-                    ok = await _aio.wait_for(
-                        client.pair(protection_level=None),
-                        timeout=PAIR_TIMEOUT,
-                    )
-                    if ok:
-                        need_cool_down = True
-                        return True
+                    await _aio.wait_for(client.connect(),
+                                        timeout=_self.PAIR_TIMEOUT)
+                    logger.info("bleak 配对成功（%s）", addr)
+                    return True
                 except NotImplementedError:
-                    logger.info("bleak.pair() 后端不支持，最后尝试打开 Windows 设置页")
+                    logger.info("当前 bleak 后端不支持程序化配对")
+                    return False
                 except _aio.TimeoutError:
-                    logger.warning("bleak.pair() 超时 %ds", PAIR_TIMEOUT)
+                    logger.warning("bleak 配对超时 %.0fs", _self.PAIR_TIMEOUT)
+                    return False
                 except Exception as exc:
-                    logger.info("bleak.pair() 非致命失败（进入兜底）：%s", exc)
+                    logger.info("bleak 配对失败（可继续尝试直接连接）：%s", exc)
+                    return False
                 finally:
                     try:
                         if getattr(client, "is_connected", False):
                             await client.disconnect()
-                            need_cool_down = True
                     except Exception:
                         pass
-
-                # Step 3: 兜底——打开 Windows 蓝牙设置页
-                if sys.platform.startswith("win"):
-                    _self._launch_windows_bluetooth_settings(addr)
-                    return "settings_opened"
-                return False
             return _do()
         return await _run_in_mta(factory)
 
@@ -410,47 +473,78 @@ class BleTransport:
             logger.info("DeviceInformation.Pairing 不可用，降级打开设置页")
             return "unsupported"
 
-        # Just Works（CONFIRM_ONLY）：注册 pairing_requested 处理器并在回调里自动
-        # accept()，从而等效于官方网页 Web Bluetooth 的"点一下就自动配对"，无需用户
-        # 进 Windows 蓝牙设置页。此前不注册处理器报 REQUIRED_HANDLER_NOT_REGISTERED。
-        kinds = int(DevicePairingKinds.CONFIRM_ONLY)
+        # 已配对就不必再弹窗（AvoidPairing 时 PairAsync 也会返回 ALREADY_PAIRED，
+        # 但直接返回能省掉一次系统调用）。
+        try:
+            if pairing.is_paired:
+                logger.info("设备已处于配对状态（WinRT is_paired=True）")
+                return True
+        except Exception:
+            pass
+
+        # Just Works（CONFIRM_ONLY）与 4 位 PIN（PROVIDE_PIN）都支持：
+        # 注册 pairing_requested 处理器，按 pairing_kind 自动 accept / 填 PIN，
+        # 等效于官方网页 Web Bluetooth 的"点一下就自动配对"。
+        # 注意：pywinrt 的枚举参数要传枚举本身（至少不要只传裸 int），
+        # 和 bleak 自己的 winrt 后端保持一致。
+        kinds = DevicePairingKinds.CONFIRM_ONLY
+        for _name in ("PROVIDE_PIN", "CONFIRM_PIN_MATCH"):
+            _extra = getattr(DevicePairingKinds, _name, None)
+            if _extra is not None:
+                try:
+                    kinds = kinds | _extra
+                except TypeError:  # 非 IntFlag 实现，退回整数按位或
+                    kinds = int(kinds) | int(_extra)
         custom = pairing.custom
+        pin_box = {"pin": "0000"}
 
         def _on_pairing_requested(_sender, args) -> None:
-            logger.info("收到系统配对请求（自动接受）：%s", args.pairing_kind)
+            kind = getattr(args, "pairing_kind", None)
             try:
-                args.accept()
+                provide_pin = getattr(DevicePairingKinds, "PROVIDE_PIN", None)
+                if provide_pin is not None and kind == provide_pin:
+                    logger.info("系统要求输入配对 PIN，自动填入 %s", pin_box["pin"])
+                    args.accept(pin_box["pin"])
+                else:
+                    logger.info("收到系统配对请求（自动接受）：%s", kind)
+                    args.accept()
             except Exception as exc:  # 设备可能已被占用/disconnect，捕获避免打断
                 logger.info("自动接受配对回调异常：%s", exc)
 
+        paired_codes = {
+            int(DevicePairingResultStatus.PAIRED),
+            int(DevicePairingResultStatus.ALREADY_PAIRED),
+        }
+        access_denied = int(DevicePairingResultStatus.ACCESS_DENIED)
+
         custom.add_pairing_requested(_on_pairing_requested)
         try:
-            pair_operation = custom.pair_async(kinds)
-            # winsdk 的 IAsyncOperation 可直接 await；事件回调会在同一线程派发
-            res = await _aio.wait_for(pair_operation, timeout=timeout)
-            status = getattr(res, "status", None)
-            paired_statuses = {
-                int(DevicePairingResultStatus.PAIRED),
-                int(DevicePairingResultStatus.ALREADY_PAIRED),
-                int(DevicePairingResultStatus.ACCESS_DENIED),  # 拒绝也算已处理
-            }
-            ok = (status is not None) and (int(status) in paired_statuses)
-            if ok and int(status) != int(DevicePairingResultStatus.ACCESS_DENIED):
-                logger.info("WinRT PairAsync 成功 status=%s", status)
-                return True
-            if status is not None and \
-                    int(status) == int(DevicePairingResultStatus.ALREADY_PAIRED):
-                logger.info("WinRT 提示已配对，直接返回成功")
-                return True
-            logger.info("WinRT PairAsync 返回 status=%s（失败），打开设置页兜底", status)
+            # 先试 0000，失败再试 1234（常见录音笔 PIN）。
+            for pin in ("0000", "1234"):
+                pin_box["pin"] = pin
+                try:
+                    # pywinrt 的 IAsyncOperation 可直接 await；事件回调在同一线程派发
+                    res = await _aio.wait_for(custom.pair_async(kinds),
+                                              timeout=timeout)
+                except _aio.TimeoutError:
+                    logger.warning("WinRT PairAsync 等待超时（PIN=%s）", pin)
+                    return "timed_out"
+                except NotImplementedError:
+                    logger.info("WinRT PairAsync 不受支持")
+                    return "unsupported"
+                except Exception as exc:
+                    logger.info("WinRT PairAsync 异常（PIN=%s）：%s", pin, exc)
+                    return False
+                status = getattr(res, "status", None)
+                code = int(status) if status is not None else None
+                if code in paired_codes:
+                    logger.info("WinRT PairAsync 成功 status=%s", status)
+                    return True
+                logger.info("WinRT PairAsync 未成功（status=%s，PIN=%s）", status, pin)
+                if code == access_denied:
+                    break
+            logger.info("WinRT 程序化配对失败，打开设置页兜底")
             return "unsupported"
-        except _aio.TimeoutError:
-            return "timed_out"
-        except NotImplementedError:
-            return "unsupported"
-        except Exception as exc:
-            logger.info("WinRT PairAsync 异常：%s", exc)
-            return False
         finally:
             try:
                 custom.remove_pairing_requested(_on_pairing_requested)
@@ -499,15 +593,16 @@ class BleTransport:
         """连接并订阅 AE22（必须）与 AE23（按键，尽力订阅）。
 
         参数：
-          quick=True 快速模式：仅 1 次尝试 + 每步超时减半，用于"设备可能已
-                    配对"时的快速探测。失败则抛异常，由上层决定是否走配对
-                    再用标准模式重试。避免未配对设备等完整 2 轮（~27s）。
+          quick=True 快速模式：仅 1 次尝试 + 每步超时减半（约 6s），只给
+                    自动重连这类"设备可能只是睡着了"的探测用；显式连接请用
+                    标准模式（2 次尝试、每次 12s），慢一点的设备也能连上。
 
         说明：
           - 显式加 connect+notify 的总超时 CONNECT_TIMEOUT；
           - 捕获常见 OSError / TimeoutError → 带"先配对/蓝牙是否关了"的友好提示；
-          - 对「Unreachable / 服务发现失败」做最多 2 次带 2s backoff 的自动重试
-            （Windows 下刚配对完设备常会瞬时不可达，重试后基本成功）。
+          - 对「Unreachable / 服务发现失败 / 超时」做最多 2 次带 backoff 的自动重试
+            （刚配对完设备常会瞬时不可达，重试后基本成功）;
+          - bleak 3.x：服务列表直接读 ``client.services``（get_services() 已移除）。
         """
         try:
             self._caller_loop = asyncio.get_running_loop()
@@ -516,14 +611,19 @@ class BleTransport:
 
         _self = self
         if quick:
-            # 快速模式：仅1次机会，每步超时减半（~6s 内出结果）
+            # 快速模式：仅 1 次机会，每步超时减半（约 6s 出结果），
+            # 供自动重连等"设备可能只是睡着了"的探测场景使用。
             CONNECT_TIMEOUT = self.CONNECT_TIMEOUT * 0.5
-            _outer_timeout_factor = 0.7  # 外层也相应缩短
             _force_max_retries_override = 0
         else:
             CONNECT_TIMEOUT = self.CONNECT_TIMEOUT
-            _outer_timeout_factor = 1.0
             _force_max_retries_override = None
+
+        max_retries = (
+            _force_max_retries_override
+            if _force_max_retries_override is not None
+            else 1
+        )
 
         def factory():
             async def _do():
@@ -535,12 +635,7 @@ class BleTransport:
                     except Exception:
                         pass
                 import asyncio as _aio
-                max_retries = (
-                    _force_max_retries_override
-                    if _force_max_retries_override is not None
-                    else 1
-                )
-                backoff = 2.0
+                backoff = _self.RETRY_BACKOFF
                 last_exc = None
                 friendly: Optional[str] = None
                 addr = getattr(device, "address", str(device))
@@ -554,6 +649,7 @@ class BleTransport:
                     unreachable_this_attempt = False
                     timeout_this_attempt = False
                     current_step = "connect"
+                    attempt_started = time.monotonic()
 
                     def _progress(msg):
                         if _self.on_connect_progress:
@@ -562,6 +658,22 @@ class BleTransport:
                             except Exception:
                                 pass
 
+                    # 监控链路是否曾经建立：bleak 的 connect() 在 BlueZ 后端
+                    # 把「建链 + GATT 服务发现」合在一起，超时取消时它会先把
+                    # is_connected 置 False，事后再看就分辨不出卡在哪一步了。
+                    link_state = {"up": False}
+
+                    async def _watch_link(c=client, st=link_state):
+                        try:
+                            while True:
+                                if c.is_connected:
+                                    st["up"] = True
+                                    return
+                                await _aio.sleep(0.05)
+                        except Exception:
+                            return
+
+                    watcher = _aio.ensure_future(_watch_link())
                     try:
                         _progress(f"正在建立 BLE 连接…（第 {attempt+1}/{max_retries+1} 次）")
                         logger.info("[connect] attempt %d/%d: client.connect() ...",
@@ -571,18 +683,19 @@ class BleTransport:
                         _self._client = client
                         # ---- 诊断：打印设备暴露的所有 GATT 服务和特征值 ----
                         current_step = "get_services"
-                        _progress("正在发现 GATT 服务…")
+                        _progress("正在读取 GATT 服务…")
                         try:
-                            svcs = await _aio.wait_for(client.get_services(),
-                                                       timeout=CONNECT_TIMEOUT)
-                            # 兼容新版 bleak：get_services() 返回的是
-                            # BleakGATTServiceCollection（dict-like，无 len()/
-                            # 直接迭代可能失败）；统一转 list 再处理。
+                            # bleak 3.x：connect() 内部已完成服务发现，不再提供
+                            # get_services() 协程；直接读 services 属性即可（同步）。
+                            svcs = client.services
+                        except Exception as exc:
+                            logger.warning("[connect] 读取 GATT 服务列表失败: %s", exc)
+                            svcs = None
+                        if svcs is not None:
                             try:
                                 svc_list = list(svcs)
                             except Exception:
-                                # 更旧版 / 非 WinRT 后端可能直接就是 list
-                                svc_list = svcs if isinstance(svcs, list) else []
+                                svc_list = []
                             svc_uuids = [str(s.uuid).lower() for s in svc_list]
                             char_uuids = []
                             for s in svc_list:
@@ -603,17 +716,12 @@ class BleTransport:
                             if not has_ae20:
                                 logger.warning(
                                     "[connect] 警告：AE20 服务不在设备暴露的服务列表里！"
-                                    "可能 Windows GATT 缓存了旧的服务列表。"
-                                    "解决：Windows 设置 → 蓝牙 → 找到 CB08 → 删除设备"
-                                    "（移除配对）→ 重新配对 → 再连接。")
+                                    "可能是系统 GATT 缓存了旧的服务列表。"
+                                    "解决：在系统蓝牙设置里删除该设备（移除配对）"
+                                    "→ 重新配对 → 再连接。")
                             if not has_ae22:
                                 logger.warning(
                                     "[connect] 警告：AE22 特征值不在设备暴露的特征列表里！")
-                        except _aio.TimeoutError:
-                            logger.warning("[connect] get_services() 超时")
-                            raise
-                        except Exception as exc:
-                            logger.warning("[connect] get_services() 异常: %s", exc)
                         # ---- 订阅 AE22 ----
                         current_step = "start_notify(AE22)"
                         _progress("正在订阅通知（AE22）…")
@@ -638,22 +746,24 @@ class BleTransport:
                     except _aio.TimeoutError as exc:
                         last_exc = exc
                         timeout_this_attempt = True
-                        logger.warning("[connect] 超时 (attempt %d, step=%s): %s",
-                                       attempt + 1, current_step, exc)
-                        step_hint = {
-                            "connect": "BLE 连接建立",
-                            "get_services": "GATT 服务发现",
-                            "start_notify(AE22)": "AE22 通知订阅",
-                            "start_notify(AE23)": "AE23 通知订阅",
-                        }.get(current_step, current_step)
-                        friendly = (
-                            f"蓝牙连接超时（{step_hint} 步骤无响应）。"
-                            "这通常表示录音笔需要先在 Windows「设置 → 蓝牙和其他设备」里"
-                            "手动完成「配对」（常见配对码 0000 / 1234），配对成功后再回到"
-                            "本页面点「连接」；也可以直接点设备旁边的「🔗 配对」按钮触发"
-                            "系统配对弹窗。如果已配对仍超时，尝试在 Windows 蓝牙设置中"
-                            "删除设备后重新配对。"
-                        )
+                        elapsed = time.monotonic() - attempt_started
+                        # bleak 在 BlueZ 后端里把「建链 + GATT 服务发现」都放在
+                        # connect() 内。超时那一刻链路还在，说明卡的是服务发现，
+                        # 而不是建链——这条区分对排查便宜设备固件问题很关键。
+                        # 注意：此时 bleak 的取消清理已经把 is_connected 置 False，
+                        # 只能靠上面的 watcher 记录的「链路曾经建立」来判断。
+                        link_still_up = bool(link_state["up"])
+                        if link_still_up and current_step == "connect":
+                            current_step = "service_discovery"
+                            logger.warning(
+                                "[connect] 链路已建立但 GATT 服务发现未完成，"
+                                "设备固件可能在服务发现阶段卡死/掉线")
+                        logger.warning(
+                            "[connect] 超时 (attempt %d/%d, step=%s, %.1fs): %r",
+                            attempt + 1, max_retries + 1, current_step,
+                            elapsed, exc)
+                        friendly = _describe_connect_timeout(
+                            current_step, elapsed, CONNECT_TIMEOUT)
                     except Exception as exc:
                         last_exc = exc
                         friendly = _describe_ble_error(exc)
@@ -671,10 +781,21 @@ class BleTransport:
                                 and getattr(exc, "winerror", None) == -2147467260):
                             timeout_this_attempt = True  # 走"超时等待后重试"分支
                             unreachable_this_attempt = False
-                    # 失败清理：无论 client 是否标记为 is_connected，都强制
-                    # disconnect() 一次——否则 WinRT 会把旧 GATT 会话对象挂在
-                    # 系统层，下一次 BleakClient() 新建连接时读到的是陈旧
-                    # COM 接口，直接抛 E_ABORT / E_NOINTERFACE。
+                    finally:
+                        watcher.cancel()
+                        try:
+                            await _aio.gather(watcher, return_exceptions=True)
+                        except Exception:
+                            pass
+                    # 失败清理：先把「当前客户端」摘掉，再 disconnect。
+                    # bleak 的 disconnect() 会同步触发 disconnected_callback；
+                    # 如果此时 _self._client 还指向这个从未连上的 client，
+                    # UI 会收到一条莫名其妙的「设备已断开」。
+                    _self._client = None
+                    # 无论 client 是否标记为 is_connected，都强制 disconnect() 一次
+                    # ——否则 WinRT 会把旧 GATT 会话对象挂在系统层，下一次
+                    # BleakClient() 新建连接时读到的是陈旧 COM 接口，
+                    # 直接抛 E_ABORT / E_NOINTERFACE。
                     try:
                         await client.disconnect()
                     except Exception:
@@ -685,7 +806,6 @@ class BleTransport:
                         client._backend = None
                     except Exception:
                         pass
-                    _self._client = None
                     should_retry = (
                         (unreachable_this_attempt or timeout_this_attempt)
                         and attempt < max_retries
@@ -694,7 +814,8 @@ class BleTransport:
                         if not friendly:
                             raise last_exc
                         raise RuntimeError(friendly) from last_exc
-                    wait = (3.0 * (attempt + 1) if timeout_this_attempt
+                    wait = (_self.RETRY_WAIT_TIMEOUT * (attempt + 1)
+                            if timeout_this_attempt
                             else backoff * (attempt + 1))
                     _progress(f"{'订阅/连接超时' if timeout_this_attempt else 'GATT 不可达'}，{wait:g}s 后重试…")
                     logger.info(
@@ -706,10 +827,11 @@ class BleTransport:
                     await _aio.sleep(wait)
             return _do()
         # 外层超时（主线程事件循环）：当 MTA worker 事件循环被 BLE 操作
-        # 阻塞时，内层 wait_for 无法触发，需要主线程的外层超时来兜底
-        # 标准模式：CONNECT_TIMEOUT(12s)×2 步 + 重试间隔 3s + 余量 → 30s
-        # 快速模式：相应缩短（系数 0.7 → 21s，远超内层 6s）
-        OUTER_TIMEOUT = 30.0 * _outer_timeout_factor  # 主线程外层超时
+        # 阻塞时，内层 wait_for 无法触发，需要主线程的外层超时来兜底。
+        # 内层最坏耗时：每轮 connect(12s) + start_notify(12s)，轮间再等 3s；
+        # 外层必须严格大于这个值，否则会在内层重试还没跑完时就误杀。
+        _round_worst = CONNECT_TIMEOUT * 2 + 5.0
+        OUTER_TIMEOUT = _round_worst * (max_retries + 1) + 5.0
         try:
             return await asyncio.wait_for(_run_in_mta(factory), timeout=OUTER_TIMEOUT)
         except asyncio.TimeoutError:
@@ -722,9 +844,9 @@ class BleTransport:
                     pass
             _MTA.restart()
             raise RuntimeError(
-                "蓝牙连接超时（BLE 操作无响应，已自动恢复）。"
-                "请尝试：1) 在 Windows「设置 → 蓝牙」中删除设备后重新配对；"
-                "2) 确认设备已开机且在附近；3) 重试连接。"
+                f"蓝牙连接超时（BLE 操作 {OUTER_TIMEOUT:.0f}s 无响应，已自动恢复）。"
+                "请确认录音笔已开机且在附近；已配对但仍失败时，在系统蓝牙设置中"
+                "删除设备后重新配对，再重试连接。"
             )
 
     async def disconnect(self) -> None:
@@ -832,7 +954,14 @@ class BleTransport:
     def _notify_key(self, _sender, data: bytearray) -> None:
         self._dispatch(self.on_key, bytes(data))
 
-    def _handle_disconnect(self, _client) -> None:
+    def _handle_disconnect(self, client=None) -> None:
+        # 连接失败后的清理也会触发该回调（bleak 的 disconnect() 会同步回调）。
+        # 此时 client 从未成为过「当前连接」，不应该向 UI 报「设备已断开」——
+        # 旧日志里 connect 超时前那条「设备已断开」就是这么来的。
+        if client is not None and client is not self._client:
+            logger.debug("忽略未激活连接的断开回调：%r",
+                         getattr(client, "address", client))
+            return
         logger.info("设备已断开")
         self._client = None
         self._dispatch(self.on_disconnect)

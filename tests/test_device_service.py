@@ -43,14 +43,17 @@ class FakeRecorder:
         self.is_connected = False
         self.drop_after_download = False
         self.connect_failures = 0
+        self.pair_result = True
+        self.pair_open_settings = None
 
     async def scan(self, timeout: float = 6.0):
         self.calls.append("scan")
         return [FakeDevice()]
 
-    async def pair(self, dev):
+    async def pair(self, dev, *, open_settings: bool = True):
         self.calls.append("pair")
-        return True
+        self.pair_open_settings = open_settings
+        return self.pair_result
 
     async def connect(self, dev, quick: bool = False):
         self.calls.append(f"connect:{quick}")
@@ -129,7 +132,8 @@ class DeviceServiceTest(unittest.TestCase):
                 svc.connect(0)
                 self.assertTrue(ev["connected"].wait(5))
                 self.assertTrue(ev["info"].wait(5))
-                self.assertIn("connect:True", fake.calls)
+                # 显式连接走标准模式（12s × 2 次），不再用 6s 的快速探测
+                self.assertIn("connect:False", fake.calls)
 
                 svc.download([0])
                 self.assertTrue(ev["downloaded"].wait(5))
@@ -153,10 +157,12 @@ class DeviceServiceTest(unittest.TestCase):
                 self.assertTrue(ev["devices"].wait(5))
                 svc.connect(0)
                 self.assertTrue(ev["connected"].wait(5))
+                reconnect_base = fake.calls.count("connect:True")
                 svc.download([0])
                 self.assertTrue(ev["downloaded"].wait(5))
                 self.assertTrue(ev["disconnected"].wait(5), "disconnect callback missing")
-                self.assertGreaterEqual(fake.calls.count("connect:True"), 2, "no auto reconnect")
+                self.assertGreater(fake.calls.count("connect:True"), reconnect_base,
+                                   "no auto reconnect")
                 self.assertTrue(fake.is_connected)
             finally:
                 svc.shutdown()
@@ -173,9 +179,10 @@ class DeviceServiceTest(unittest.TestCase):
                 svc.connect(0)
                 self.assertTrue(ev["connected"].wait(5))
                 fake.is_connected = False
+                reconnect_base = fake.calls.count("connect:True")
                 svc.download([0])
                 self.assertTrue(ev["downloaded"].wait(5))
-                self.assertGreaterEqual(fake.calls.count("connect:True"), 2)
+                self.assertGreater(fake.calls.count("connect:True"), reconnect_base)
             finally:
                 svc.shutdown()
 
@@ -192,10 +199,11 @@ class DeviceServiceTest(unittest.TestCase):
                 self.assertTrue(ev["connected"].wait(5))
                 fake.is_connected = False
                 fake.connect_failures = 1  # 第一次重连超时，第二次成功
+                reconnect_base = fake.calls.count("connect:True")
                 svc.download([0])
                 self.assertTrue(ev["downloaded"].wait(5))
                 self.assertTrue(fake.is_connected)
-                self.assertGreaterEqual(fake.calls.count("connect:True"), 3)
+                self.assertGreaterEqual(fake.calls.count("connect:True"), reconnect_base + 2)
             finally:
                 svc.shutdown()
 
@@ -246,6 +254,81 @@ class DeviceServiceTest(unittest.TestCase):
                 svc.scan(1.0)
                 self.assertTrue(ev["error"].wait(5))
                 self.assertIn("蓝牙不可用", got["error"])
+            finally:
+                svc.shutdown()
+
+    def test_explicit_connect_does_not_pair_on_linux(self) -> None:
+        # Linux/BlueZ 上 pairing 要额外建一条连接，显式连接时不该自动做；
+        # 用户可以用「配对」按钮单独触发。
+        with TemporaryDirectory() as td:
+            out = Path(td) / "bt"
+            out.mkdir(parents=True, exist_ok=True)
+            fake = FakeRecorder(out)
+            svc, ev, got = self._service(out, lambda: fake)
+            try:
+                svc.scan(1.0)
+                self.assertTrue(ev["devices"].wait(5))
+                svc.connect(0)
+                self.assertTrue(ev["connected"].wait(5))
+                self.assertNotIn("pair", fake.calls)
+            finally:
+                svc.shutdown()
+
+    def test_pair_button(self) -> None:
+        with TemporaryDirectory() as td:
+            out = Path(td) / "bt"
+            out.mkdir(parents=True, exist_ok=True)
+            fake = FakeRecorder(out)
+            svc, ev, got = self._service(out, lambda: fake)
+            try:
+                svc.scan(1.0)
+                self.assertTrue(ev["devices"].wait(5))
+                svc.pair(0)
+                time.sleep(0.3)
+                self.assertIn("pair", fake.calls)
+                self.assertTrue(fake.pair_open_settings)
+                self.assertFalse(ev["error"].is_set())
+            finally:
+                svc.shutdown()
+
+    def test_pair_failure_reports_error(self) -> None:
+        with TemporaryDirectory() as td:
+            out = Path(td) / "bt"
+            out.mkdir(parents=True, exist_ok=True)
+            fake = FakeRecorder(out)
+            fake.pair_result = False
+            svc, ev, got = self._service(out, lambda: fake)
+            try:
+                svc.scan(1.0)
+                self.assertTrue(ev["devices"].wait(5))
+                svc.pair(0)
+                self.assertTrue(ev["error"].wait(5))
+                self.assertIn("配对", str(got["error"]))
+            finally:
+                svc.shutdown()
+
+    def test_windows_pairs_first_without_opening_settings(self) -> None:
+        # Windows 上连接前先试程序化配对，但不要自动弹系统设置页；
+        # 配对不可用时仍继续尝试连接（设备可能本来就不需要配对）。
+        from unittest import mock
+
+        with TemporaryDirectory() as td:
+            out = Path(td) / "bt"
+            out.mkdir(parents=True, exist_ok=True)
+            fake = FakeRecorder(out)
+            fake.pair_result = "settings_opened"
+            svc, ev, got = self._service(out, lambda: fake)
+            try:
+                svc.scan(1.0)
+                self.assertTrue(ev["devices"].wait(5))
+                with mock.patch("recorder_desktop.core.device_service.sys") as fake_sys:
+                    fake_sys.platform = "win32"
+                    svc.connect(0)
+                    self.assertTrue(ev["connected"].wait(5))
+                self.assertIn("pair", fake.calls)
+                self.assertFalse(fake.pair_open_settings)
+                self.assertIn("connect:False", fake.calls)
+                self.assertFalse(ev["error"].is_set())
             finally:
                 svc.shutdown()
 

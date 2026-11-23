@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import shutil
+import subprocess
 import wave
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -14,6 +17,11 @@ from pathlib import Path
 
 AUDIO_SUFFIXES = (".wav", ".opus")
 RECORD_DIR_NAMES = ("record", "RECORD", "Record", "REC")
+# Linux/macOS 常见挂载根。udisks2 默认是 /run/media/<用户>/<卷标>（两级），
+# 老系统 /media/<卷标> 或 /media/<用户>/<卷标>，手工挂载多在 /mnt/<名字>。
+POSIX_MOUNT_BASES = ("/run/media", "/media", "/mnt", "/Volumes")
+# 自动挂载时跳过的文件系统：交换区、加密卷、光盘镜像。
+SKIP_FSTYPES = ("swap", "iso9660", "udf")
 
 
 @dataclass(frozen=True)
@@ -32,24 +40,61 @@ class CardVolume:
     files: list[RecordedFile]
 
 
+def _candidate_mount_roots(
+    bases: Iterable[Path] | None = None, depth: int = 2
+) -> list[Path]:
+    """枚举 POSIX 下可能的挂载点目录（只列目录，不判断是否真的挂了盘）。
+
+    depth=2 是为了覆盖 udisks2 的 ``/run/media/<用户>/<卷标>``；同时也会列到
+    挂在里面的普通子目录，但只有真正含 ``record/`` 的目录才会被当成录音卡，
+    所以多列一些没有副作用。
+    """
+    if bases is None:
+        bases = [Path(p) for p in POSIX_MOUNT_BASES]
+    out: list[Path] = []
+    seen: set[str] = set()
+
+    def walk(p: Path, level: int) -> None:
+        try:
+            children = sorted(p.iterdir(), key=lambda x: x.name)
+        except OSError:
+            return
+        for child in children:
+            try:
+                if not child.is_dir():
+                    continue
+            except OSError:
+                continue
+            key = str(child)
+            if key not in seen:
+                seen.add(key)
+                out.append(child)
+            if level > 1:
+                walk(child, level - 1)
+
+    for base in bases:
+        try:
+            if base.is_dir():
+                walk(base, depth)
+        except OSError:
+            continue
+    return out
+
+
 def _list_drives() -> list[Path]:
-    """Windows：os.listdrives（3.12+）；其它平台退回挂载点扫描。"""
+    """Windows：os.listdrives（3.12+）；其它平台枚举常见挂载点（两级）。"""
     try:
         return [Path(d) for d in os.listdrives()]  # type: ignore[attr-defined]
     except Exception:
         pass
-    roots: list[Path] = []
     if os.name == "nt":
+        roots: list[Path] = []
         for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
             p = Path(f"{letter}:/")
             if p.exists():
                 roots.append(p)
-    else:
-        for base in ("/media", "/mnt", "/Volumes"):
-            b = Path(base)
-            if b.is_dir():
-                roots.extend([p for p in b.iterdir() if p.is_dir()])
-    return roots
+        return roots
+    return _candidate_mount_roots()
 
 
 def find_record_dir(volume_root: Path) -> Path | None:
@@ -121,6 +166,135 @@ def find_card_volumes() -> list[CardVolume]:
         except OSError:
             continue
     return cards
+
+
+# ================================================================ Linux 自动挂载
+# 桌面环境不一定自动挂载；而“已挂载”也可能落在老代码没扫的 /run/media/<user>/。
+# 这里用 lsblk 找“可移动且未挂载”的分区，再用 udisksctl（无需 root）挂上。
+
+@dataclass(frozen=True)
+class MountAttempt:
+    device: str
+    ok: bool
+    mountpoint: Path | None
+    message: str
+
+
+def _run(cmd: list[str], timeout: float = 10.0) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(
+            cmd, capture_output=True, text=True, timeout=timeout, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _lsblk_tree() -> dict | None:
+    # PATH 列需要 util-linux >= 2.38；老系统退回用 NAME 拼 /dev/。
+    for columns in (
+        "NAME,PATH,TYPE,RM,TRAN,FSTYPE,MOUNTPOINT,LABEL",
+        "NAME,TYPE,RM,TRAN,FSTYPE,MOUNTPOINT,LABEL",
+    ):
+        cp = _run(["lsblk", "-J", "-o", columns])
+        if cp is None or cp.returncode != 0 or not (cp.stdout or "").strip():
+            continue
+        try:
+            return json.loads(cp.stdout)
+        except json.JSONDecodeError:
+            continue
+    return None
+
+
+def _walk_blockdevices(node: dict) -> Iterable[dict]:
+    yield node
+    for child in node.get("children") or []:
+        yield from _walk_blockdevices(child)
+
+
+def removable_unmounted_partitions(tree: dict | None = None) -> list[str]:
+    """返回「可移动 + 有文件系统 + 未挂载」的块设备路径（如 /dev/sdb1）。
+
+    tree 参数供单测注入；缺省时调用 lsblk。只认 USB / 可移动介质，
+    绝不碰内置磁盘（避免自动挂载用户的系统分区）。
+    """
+    tree = tree if tree is not None else _lsblk_tree()
+    if not tree:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for top in tree.get("blockdevices", []):
+        for dev in _walk_blockdevices(top):
+            if dev.get("type") not in ("part", "disk"):
+                continue
+            if not dev.get("rm") and dev.get("tran") != "usb":
+                continue
+            if dev.get("mountpoint"):
+                continue
+            fstype = (dev.get("fstype") or "").strip().lower()
+            if not fstype or fstype in SKIP_FSTYPES or fstype.startswith("crypto"):
+                continue
+            path = dev.get("path") or (
+                f"/dev/{dev['name']}" if dev.get("name") else None
+            )
+            if path and path not in seen:
+                seen.add(path)
+                out.append(path)
+    return out
+
+
+def _parse_mounted_path(text: str) -> Path | None:
+    """从 udisksctl 输出里取挂载点：``Mounted /dev/sdb1 at /run/media/u/CB08.``"""
+    for line in text.splitlines():
+        if " at " not in line:
+            continue
+        candidate = line.split(" at ", 1)[1].strip().rstrip(".")
+        if candidate.startswith("/"):
+            return Path(candidate)
+    return None
+
+
+def mount_removable_devices(tree: dict | None = None) -> list[MountAttempt]:
+    """Linux：用 udisksctl 挂载未挂载的可移动分区（polkit 授权，无需 root）。"""
+    if os.name == "nt":
+        return []
+    devices = removable_unmounted_partitions(tree)
+    if not devices:
+        return []
+    udisksctl = shutil.which("udisksctl")
+    if not udisksctl:
+        return [
+            MountAttempt(
+                dev, False, None,
+                f"检测到可移动设备 {dev}，但未找到 udisksctl，无法自动挂载；"
+                "请手动挂载录音卡后重试。",
+            )
+            for dev in devices
+        ]
+    attempts: list[MountAttempt] = []
+    for dev in devices:
+        cp = _run([udisksctl, "mount", "-b", dev])
+        if cp is None:
+            attempts.append(
+                MountAttempt(dev, False, None, f"自动挂载 {dev} 失败：无法执行 udisksctl"))
+            continue
+        output = f"{cp.stdout or ''}{cp.stderr or ''}".strip()
+        mountpoint = _parse_mounted_path(output)
+        if cp.returncode == 0:
+            attempts.append(
+                MountAttempt(
+                    dev, True, mountpoint,
+                    f"已自动挂载 {dev}"
+                    + (f" → {mountpoint}" if mountpoint else ""),
+                )
+            )
+        else:
+            attempts.append(
+                MountAttempt(
+                    dev, False, mountpoint,
+                    f"自动挂载 {dev} 未成功：{output[:200] or '未知错误'}",
+                )
+            )
+    return attempts
 
 
 def verify_audio(path: Path) -> tuple[bool, str]:

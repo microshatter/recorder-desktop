@@ -29,10 +29,32 @@ def default_archive_dir() -> str:
     )
 
 
+def default_model_cache_dir() -> str:
+    """模型缓存默认目录。
+
+    Windows：沿用 D 盘（本机 C 盘紧张），D 盘不存在时退回 LOCALAPPDATA；
+    Linux/macOS：用 XDG 缓存目录（$XDG_CACHE_HOME 或 ~/.cache），避免在
+    工作目录里创建一个字面量 ``D:`` 目录。
+    """
+    if os.name == "nt":
+        d = Path("D:/.cache/modelscope/hub")
+        try:
+            if Path(d.drive + "/").exists():
+                return str(d)
+        except OSError:
+            pass
+        base = os.environ.get("LOCALAPPDATA")
+        root = Path(base) if base else Path.home()
+        return str(root / "modelscope" / "hub")
+    cache = os.environ.get("XDG_CACHE_HOME")
+    root = Path(cache) if cache else Path.home() / ".cache"
+    return str(root / "modelscope" / "hub")
+
+
 @dataclass
 class AppSettings:
     archive_dir: str = field(default_factory=default_archive_dir)
-    model_cache_dir: str = "D:/.cache/modelscope/hub"
+    model_cache_dir: str = field(default_factory=default_model_cache_dir)
     poll_seconds: int = 3
     language: str = "auto"  # auto / zh / en / ja / ko / yue
     auto_delete: bool = False  # 转写成功后才删除卡内文件（默认关闭，安全优先）

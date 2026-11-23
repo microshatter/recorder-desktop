@@ -74,7 +74,7 @@ class PipelineWorker(QObject):
         self.log_line.emit(tr("worker_started", seconds=self.settings.poll_seconds))
         while not self._stop.is_set():
             try:
-                cards = self.pipeline.volumes()
+                cards = self.pipeline.volumes_auto()
                 if cards:
                     detail = "；".join(f"{c.root}（{len(c.files)}）" for c in cards)
                     self.card_status.emit(tr("sb_card", detail=detail))
@@ -453,6 +453,9 @@ class MainWindow(QMainWindow):
         self.ble_combo.setMinimumWidth(240)
         btn_conn = QPushButton(tr("ble_connect"))
         btn_conn.clicked.connect(self._ble_connect)
+        btn_pair = QPushButton(tr("ble_pair"))
+        btn_pair.setToolTip(tr("ble_pair_tip"))
+        btn_pair.clicked.connect(self._ble_pair)
         btn_disc = QPushButton(tr("ble_disconnect"))
         btn_disc.clicked.connect(self._ble_disconnect)
         btn_refresh = QPushButton(tr("ble_refresh"))
@@ -461,6 +464,7 @@ class MainWindow(QMainWindow):
         row.addWidget(btn_scan)
         row.addWidget(self.ble_combo)
         row.addWidget(btn_conn)
+        row.addWidget(btn_pair)
         row.addWidget(btn_disc)
         row.addWidget(btn_refresh)
         v.addLayout(row)
@@ -508,6 +512,10 @@ class MainWindow(QMainWindow):
     @Slot()
     def _ble_connect(self) -> None:
         self.device_service.connect(self.ble_combo.currentIndex())
+
+    @Slot()
+    def _ble_pair(self) -> None:
+        self.device_service.pair(self.ble_combo.currentIndex())
 
     @Slot()
     def _ble_disconnect(self) -> None:
