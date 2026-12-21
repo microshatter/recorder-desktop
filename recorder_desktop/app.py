@@ -58,7 +58,10 @@ def create_app(argv: list[str] | None = None) -> tuple[QApplication, MainWindow 
     settings = AppSettings.load()
     settings.ensure_dirs()
     i18n.set_language(settings.ui_language if settings.ui_language in i18n.LANGUAGES else i18n.DEFAULT_LANGUAGE)
-    app.setApplicationDisplayName(i18n.tr("window_title"))
+    if hasattr(app, "setApplicationDisplayName"):  # Qt 6.10 起为 setDisplayName
+        app.setApplicationDisplayName(i18n.tr("window_title"))
+    else:
+        app.setDisplayName(i18n.tr("window_title"))
 
     if _notify_existing():
         log.info("检测到已运行的实例，已唤醒主窗口")

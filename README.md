@@ -1,6 +1,6 @@
 # 录音卡桌面助手（recorder-desktop-pyside）
 
-QS668 / CB08 录音卡的 Windows / Linux 桌面应用（PySide6）：**USB 接入自动发现 → 自动复制校验 → 本地转写（同名 `.txt`）→ 可选安全删除卡内文件**。不依赖云端，录音不离开本机。
+QS668 / CB08 与 Ai08 录音卡的 Windows / Linux 桌面应用（PySide6）：**USB 接入自动发现 → 自动复制校验 → 本地转写（同名 `.txt`）→ 可选安全删除卡内文件**；蓝牙页连接后自动识别卡型（见下）。不依赖云端，录音不离开本机。
 
 > **平台**：Windows 全功能；Linux 已支持 USB 导入（自动发现 `/run/media/<用户>/<卷标>`，未挂载时用 udisks2 自动挂载），BLE 需 BlueZ 含 2026-03 次要服务发现修复，否则会给出明确诊断。
 >
@@ -31,13 +31,52 @@ uv run python main.py
 
 首次转写时自动下载 SenseVoiceSmall ONNX 模型（约 230 MiB）到设置中的"模型缓存目录"（Windows 默认 `D:/.cache/modelscope/hub`，D 盘不存在时退回 `%LOCALAPPDATA%`；Linux 默认 `~/.cache/modelscope/hub`，可用 `XDG_CACHE_HOME` 覆盖）。原始 40B Opus 解码依赖 `ffmpeg`（需在 PATH；本机已装）。
 
-## 蓝牙（BLE）模式
+## 打包（PyInstaller）
 
-设置页相邻的 **“设备（蓝牙）”** 页提供：扫描（自动过滤 AE20 服务/QS668/CB08 名称）、连接/断开、读取电量/存储/版本、文件列表、按所选下载或删除（删除需二次确认）。
+> 以下流程对应 `main` 分支（Python 3.14）。
 
-- 下载目录：档案目录下的 `bt/`；删除走协议格式 B（只在 BLE 连接下）。
-- 依赖 bleak + 系统蓝牙适配器（Windows 走 WinRT，Linux 走 BlueZ）；设备需开机并广播。下载/删除失败不影响本地录音与 USB 自动导入。
-- 实现：core/ble.py、core/device.py（MIT 上游）+ core/device_service.py（后台 asyncio 循环桥接 Qt）。
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1
+# 产物：dist\RecorderDesktop\RecorderDesktop.exe（onedir，已带 ffmpeg.exe）
+```
+
+- 主程序打包为 windowed onedir；本机验证：exe 可启动并常驻（离屏 8s 存活）。
+- 体积约 650 MB（Qt/PySide6 约 430 MB + ffmpeg 223 MB），属预期；如需减小可换精简版 ffmpeg。
+- **ASR 的 3.12 worker 环境不随包分发**（`main` 分支）：目标机需按上文准备 `.cache/venv-asr`（或将设置里的 ASR Python 指向已有 3.12 环境）；未配置时应用仍可运行，仅转写会失败且不删卡。
+
+## 蓝牙（BLE）模式：支持两种录音卡
+
+设置页相邻的 **“设备（蓝牙）”** 页提供：扫描（自动过滤 AE20/D0D0 服务与 QS668/CB08/Ai08 名称）、连接/断开、读取状态、文件列表、按所选下载或删除（删除需二次确认）。连接后**自动识别卡型**，并只显示该卡支持的功能模块。
+
+| | QS668 / CB08（旧卡） | **Ai08（新卡，鑫无协议 V1.0）** |
+|---|---|---|
+| 判定依据 | GATT 服务 `AE20` | GATT 服务 `0000d0d0` |
+| 帧格式 | 6B 头 + CRC-16/XMODEM + 2B LE LEN | 4B 头 `CA AC CMD LEN`，**无 CRC、无序号** |
+| 文件下载 | BLE（原协议） | **Wi-Fi 热点 + TCP 22000**（主通道）；BLE 为保守备用 |
+| 录音控制 | 不支持 | 开始 / 暂停 / 继续 / 结束（CMD 04–07） |
+| 特有模块 | 电量 / 存储 / 版本 | 电量 / 录音状态 / 序列号 / MAC、热点开关、TCP 端点设置 |
+
+### 使用 Ai08 的 Wi-Fi 快传
+
+1. 页面上点“开启热点”，应用通过 BLE 发 `F3 01` 取回 `SSID,密码` 并写进日志；
+2. 电脑连入该热点（默认录音卡为 `192.168.10.1`，应用为 TCP 客户端）；
+3. 端点可在页面上改（主机 / 端口 / 本机绑定 IP）——**有线网同时在线时**填本机在该网段的地址（如 `192.168.10.2`）强制走录音卡网卡；
+4. 选文件 → “Wi-Fi 下载”。落盘目录同为档案目录 `bt/`，文件名取卡内的 14 位时间戳基名 + `.aac`。
+
+实现要点（`core/ai08_wifi.py`）：TCP 无消息边界，故**严格收满目录里的文件字节数**再读结束帧 `AC CA 08 01 02`，绝不在缓冲里搜结束标记；任何不一致都保留 `.part` 并报错，不会把不完整数据改名成成功。
+
+### 共同行为
+
+- 下载目录：档案目录下 `bt/`；删除需二次确认（Ai08 走 CMD 0A，仅发 14 位数字名；QS668 走协议格式 B，只在 BLE 连接下）。
+- 依赖 `bleak` + 系统蓝牙适配器（Windows 走 WinRT，Linux 走 BlueZ）；录音卡需开机并广播；失败不影响本地录音与 USB 自动导入。
+- 实现：`core/bletransport.py`（两种卡共用的传输层，按 `BleProfile` 参数化）、`core/device.py` + `core/qs668_adapter.py`、`core/ai08_protocol.py` / `ai08_device.py` / `ai08_wifi.py`、`core/device_service.py`（asyncio 后台循环桥接 Qt）、`ui/main_window.py`。
+
+### Ai08 的已知边界（不猜测、不造假）
+
+- **容量（剩余/已用）未显示**：52B 设备信息里只有 `battery` 偏移经日志确认为电量，其余 4 个 BE32 语义未证实，界面显示“—”。
+- **固件版本未显示**：字段偏移未证实。
+- **破坏性命令未接入**：格式化（0B）、恢复出厂（0C）、OTA（50–52）一律不发。
+- **BLE 文件通道（08 + D0D4）协议未给出分片格式**，实现按“累计到目录 size、3s 无数据即中断、失败留 `.part`”的保守策略；Wi-Fi 通道才是协议推荐路径。
 
 ## 使用流程
 
@@ -48,12 +87,10 @@ uv run python main.py
 
 ## 已知限制 / 下一步
 
-- 蓝牙（手动扫描/列表/下载/删除）沿用上游 NextProto 核心，尚未接入本 GUI（下一步）
+- Ai08 的**容量与固件版本**未显示（字段语义未证实，不填猜测值）；录音控制与热点已在协议层实现，仍待真机逐项验证
 - 长录音（>5 分钟）转写、方言/强噪声下的准确率仍待实测；当前输出无标点
-- 打包（PyInstaller，含 ffmpeg）与签名尚未做
+- 代码签名与自动更新尚未做
 
 ## 许可与来源
 
 `recorder_desktop/core/` 下的 `asr.py`、`protocol.py`、`crc16.py` 复用自 MIT 项目 **NextProto**（uui77）与 **record**（lomehong），见 [core/ATTRIBUTION.md](recorder_desktop/core/ATTRIBUTION.md)。
-
-

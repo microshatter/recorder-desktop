@@ -12,7 +12,7 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from recorder_desktop.core import ble
+from recorder_desktop.core import bletransport as ble
 
 
 class FakeCharacteristic:

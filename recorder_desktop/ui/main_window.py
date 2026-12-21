@@ -96,14 +96,15 @@ class PipelineWorker(QObject):
 class MainWindow(QMainWindow):
     devices_found = Signal(object)
     ble_log = Signal(str)
-    ble_connected = Signal(str)
+    ble_connected = Signal(object)  # DeviceInfo
     ble_disconnected = Signal(str)
     ble_files = Signal(object)
     ble_progress = Signal(str, int, int)
     ble_downloaded = Signal(str)
     ble_deleted = Signal(str)
     ble_error = Signal(str)
-    ble_info = Signal(object)
+    ble_info = Signal(object)  # CardStatus / Qs668 信息对象
+    ble_recording = Signal(str)
 
     def __init__(self, settings: AppSettings):
         super().__init__()
@@ -113,7 +114,7 @@ class MainWindow(QMainWindow):
             self.settings.archive_path / "bt",
             on_log=lambda m: self.ble_log.emit(m),
             on_devices=lambda d: self.devices_found.emit(d),
-            on_connected=lambda d: self.ble_connected.emit(f"{d.name} ({d.address})"),
+            on_connected=lambda d: self.ble_connected.emit(d),
             on_disconnected=lambda m: self.ble_disconnected.emit(m),
             on_files=lambda f: self.ble_files.emit(f),
             on_progress=lambda n, done, total: self.ble_progress.emit(n, done, total),
@@ -121,6 +122,7 @@ class MainWindow(QMainWindow):
             on_deleted=lambda name: self.ble_deleted.emit(name),
             on_error=lambda m: self.ble_error.emit(m),
             on_info=lambda i: self.ble_info.emit(i),
+            on_recording=lambda k: self.ble_recording.emit(k),
         )
         for sig, slot in ((self.devices_found, self._on_ble_devices),
                           (self.ble_log, self._append_log),
@@ -131,9 +133,11 @@ class MainWindow(QMainWindow):
                           (self.ble_downloaded, self._on_ble_downloaded),
                           (self.ble_deleted, self._on_ble_deleted),
                           (self.ble_error, self._on_ble_error),
-                          (self.ble_info, self._on_ble_info)):
+                          (self.ble_info, self._on_ble_info),
+                          (self.ble_recording, self._on_ble_recording)):
             sig.connect(slot)
         self._log_lines: list[str] = []
+        self._model_key = ""
         self._quitting = False
         self._thread: QThread | None = None
         self._worker: PipelineWorker | None = None
@@ -470,7 +474,63 @@ class MainWindow(QMainWindow):
         v.addLayout(row)
 
         self.ble_info_label = QLabel("")
+        self.ble_info_label.setWordWrap(True)
         v.addWidget(self.ble_info_label)
+
+        # 录音控制（Ai08 才显示；QS668 固件不支持 App 侧录音控制）
+        self.ble_rec_bar = QWidget()
+        rec_row = QHBoxLayout(self.ble_rec_bar)
+        rec_row.setContentsMargins(0, 0, 0, 0)
+        rec_row.addWidget(QLabel(tr("ble_recording_controls")))
+        for key, action in (("ble_rec_start", "start"), ("ble_rec_pause", "pause"),
+                            ("ble_rec_resume", "resume"), ("ble_rec_stop", "stop")):
+            btn = QPushButton(tr(key))
+            btn.clicked.connect(lambda _=False, a=action: self._ble_record(a))
+            rec_row.addWidget(btn)
+        rec_row.addStretch(1)
+        self.ble_rec_bar.setVisible(False)
+        v.addWidget(self.ble_rec_bar)
+
+        # Wi-Fi 快传区（默认隐藏，识别为 Ai08 后显示）
+        self.ble_wifi_box = QWidget()
+        wifi_v = QVBoxLayout(self.ble_wifi_box)
+        wifi_v.setContentsMargins(0, 0, 0, 0)
+        wifi_row = QHBoxLayout()
+        wifi_row.addWidget(QLabel(tr("ble_wifi_group")))
+        btn_hot_on = QPushButton(tr("ble_hotspot_on"))
+        btn_hot_on.clicked.connect(lambda: self.device_service.set_hotspot(True))
+        btn_hot_off = QPushButton(tr("ble_hotspot_off"))
+        btn_hot_off.clicked.connect(lambda: self.device_service.set_hotspot(False))
+        wifi_row.addWidget(btn_hot_on)
+        wifi_row.addWidget(btn_hot_off)
+        wifi_row.addStretch(1)
+        wifi_v.addLayout(wifi_row)
+
+        tcp_row = QHBoxLayout()
+        tcp_row.addWidget(QLabel(tr("ble_tcp_host")))
+        self.ed_tcp_host = QLineEdit(self.settings.bt_tcp_host)
+        self.ed_tcp_host.setMaximumWidth(160)
+        tcp_row.addWidget(self.ed_tcp_host)
+        tcp_row.addWidget(QLabel(tr("ble_tcp_port")))
+        self.spin_tcp_port = QSpinBox()
+        self.spin_tcp_port.setRange(1, 65535)
+        self.spin_tcp_port.setValue(self.settings.bt_tcp_port)
+        tcp_row.addWidget(self.spin_tcp_port)
+        tcp_row.addWidget(QLabel(tr("ble_bind")))
+        self.ed_tcp_bind = QLineEdit(self.settings.bt_tcp_bind)
+        self.ed_tcp_bind.setMaximumWidth(160)
+        tcp_row.addWidget(self.ed_tcp_bind)
+        btn_apply = QPushButton(tr("ble_apply_tcp"))
+        btn_apply.clicked.connect(self._ble_apply_tcp)
+        tcp_row.addWidget(btn_apply)
+        tcp_row.addStretch(1)
+        wifi_v.addLayout(tcp_row)
+
+        hint = QLabel(tr("ble_wifi_note"))
+        hint.setWordWrap(True)
+        wifi_v.addWidget(hint)
+        self.ble_wifi_box.setVisible(False)
+        v.addWidget(self.ble_wifi_box)
 
         self.ble_table = QTableWidget(0, 3)
         self.ble_table.setHorizontalHeaderLabels(
@@ -483,14 +543,18 @@ class MainWindow(QMainWindow):
         v.addWidget(self.ble_table, 1)
 
         row2 = QHBoxLayout()
-        btn_dl = QPushButton(tr("ble_download_sel"))
-        btn_dl.clicked.connect(self._ble_download)
+        self.btn_dl = QPushButton(tr("ble_download_sel"))
+        self.btn_dl.clicked.connect(self._ble_download)
+        self.btn_wifi_dl = QPushButton(tr("ble_wifi_download"))
+        self.btn_wifi_dl.setVisible(False)
+        self.btn_wifi_dl.clicked.connect(self._ble_download_wifi)
         btn_del = QPushButton(tr("ble_delete_sel"))
         btn_del.clicked.connect(self._ble_delete)
         self.ble_progress_bar = QProgressBar()
         self.ble_progress_bar.setRange(0, 100)
         self.ble_progress_bar.setValue(0)
-        row2.addWidget(btn_dl)
+        row2.addWidget(self.btn_dl)
+        row2.addWidget(self.btn_wifi_dl)
         row2.addWidget(btn_del)
         row2.addWidget(self.ble_progress_bar, 1)
         v.addLayout(row2)
@@ -498,8 +562,41 @@ class MainWindow(QMainWindow):
         note = QLabel(tr("ble_note"))
         note.setWordWrap(True)
         v.addWidget(note)
+        wifi_hint = QLabel(tr("ble_wifi_hint"))
+        wifi_hint.setWordWrap(True)
+        v.addWidget(wifi_hint)
         self._ble_files = []
         return w
+
+    def _set_model_ui(self, model_key: str) -> None:
+        """按卡型显示/隐藏录音控制与 Wi-Fi 快传。"""
+        self._model_key = model_key
+        is_ai08 = model_key == "ai08"
+        self.ble_rec_bar.setVisible(is_ai08)
+        self.ble_wifi_box.setVisible(is_ai08)
+        self.btn_wifi_dl.setVisible(is_ai08)
+        self.btn_dl.setVisible(not is_ai08)
+
+    def _ble_apply_tcp(self) -> None:
+        host = self.ed_tcp_host.text().strip() or "192.168.10.1"
+        port = self.spin_tcp_port.value()
+        bind = self.ed_tcp_bind.text().strip()
+        self.settings.bt_tcp_host = host
+        self.settings.bt_tcp_port = port
+        self.settings.bt_tcp_bind = bind
+        self.settings.save()
+        self.device_service.configure_tcp(host, port, bind)
+
+    def _ble_record(self, action: str) -> None:
+        self.device_service.record_action(action)
+
+    @Slot()
+    def _ble_download_wifi(self) -> None:
+        rows = self._ble_selected_rows()
+        if not rows:
+            return
+        self.ble_progress_bar.setValue(0)
+        self.device_service.download_wifi(rows)
 
     def _ble_selected_rows(self) -> list[int]:
         return sorted({i.row() for i in self.ble_table.selectedIndexes()})
@@ -533,15 +630,31 @@ class MainWindow(QMainWindow):
             self.ble_status.setText(tr("ble_device_none"))
         self._append_log(f"BLE 扫描到 {len(infos)} 个设备")
 
-    def _on_ble_connected(self, text: str) -> None:
+    def _on_ble_connected(self, dev) -> None:
+        text = f"{getattr(dev, 'name', '')} ({getattr(dev, 'address', '')})"
         self.ble_status.setText(tr("ble_connected"))
-        self._append_log(f"BLE {tr('ble_connected')}: {text}")
+        self._set_model_ui(getattr(dev, "model", "") or "qs668")
+        self._append_log(f"BLE {tr('ble_connected')}: {text}"
+                         f" · {getattr(dev, 'model_label', '') or 'QS668 / CB08'}")
+        if getattr(dev, "serial", ""):
+            self._append_log(f"{tr('ble_serial')}: {dev.serial}"
+                             f"  {tr('ble_mac')}: {getattr(dev, 'mac', '')}")
 
     def _on_ble_disconnected(self, text: str) -> None:
         self.ble_status.setText(tr("ble_disconnected"))
         self._append_log(f"BLE {text}")
 
     def _on_ble_info(self, info) -> None:
+        status = getattr(info, "status", None)
+        if status is not None:
+            self._render_card_status(status)
+            return
+        # 极端兼容：早期实现曾回调 dict；非 dict 直接忽略，避免界面崩在设备数据上
+        getter = getattr(info, "get", None)
+        if getter is None:
+            self._append_log(f"未识别的设备信息：{info!r}")
+            return
+
         def fmt(v):
             if isinstance(v, (list, tuple)) and len(v) == 2:
                 try:
@@ -550,10 +663,36 @@ class MainWindow(QMainWindow):
                     return str(v)
             return str(v)
 
-        parts = [f"{tr('ble_battery')}: {info.get('battery')}",
-                 f"{tr('ble_capacity')}: {fmt(info.get('capacity'))}",
-                 f"{tr('ble_version')}: {info.get('version')}"]
+        parts = [f"{tr('ble_battery')}: {getter('battery')}",
+                 f"{tr('ble_capacity')}: {fmt(getter('capacity'))}",
+                 f"{tr('ble_version')}: {getter('version')}"]
         self.ble_info_label.setText("  |  ".join(parts))
+
+    def _render_card_status(self, status) -> None:
+        model = (getattr(status, "model_label", "") or
+                 (tr("ble_model_unknown") if not self._model_key else self._model_key))
+        parts = [f"{tr('ble_model')}: {model}"]
+        if status.battery is not None:
+            parts.append(f"{tr('ble_battery')}: {status.battery}%")
+        if status.used_bytes is not None or status.free_bytes is not None:
+            parts.append(f"{tr('ble_used')}: {self._fmt(status.used_bytes or 0)}"
+                         f" / {tr('ble_free')}: {self._fmt(status.free_bytes or 0)}")
+        if getattr(status, "state_key", ""):
+            parts.append(f"{tr('ble_state')}: {tr(status.state_key)}")
+        identity = getattr(status, "identity", None)
+        if identity is not None and getattr(identity, "serial_display", ""):
+            parts.append(f"{tr('ble_serial')}: {identity.serial_display}")
+        if getattr(status, "serial", ""):
+            parts.append(f"{tr('ble_serial')}: {status.serial}")
+        if getattr(status, "firmware", ""):
+            parts.append(f"{tr('ble_version')}: {status.firmware}")
+        self.ble_info_label.setText("  |  ".join(parts))
+
+    def _on_ble_recording(self, action: str) -> None:
+        key = {"start": "ai08_rec_started", "stop": "ai08_rec_stopped",
+               "pause": "ai08_rec_paused", "resume": "ai08_rec_resumed"}.get(action)
+        if key:
+            self._append_log(tr(key))
 
     def _on_ble_files(self, files) -> None:
         self._ble_files = list(files)
@@ -561,7 +700,8 @@ class MainWindow(QMainWindow):
         for f in files:
             row = self.ble_table.rowCount()
             self.ble_table.insertRow(row)
-            self.ble_table.setItem(row, 0, QTableWidgetItem(f.name))
+            self.ble_table.setItem(
+                row, 0, QTableWidgetItem(getattr(f, "display", "") or f.name))
             self.ble_table.setItem(row, 1, QTableWidgetItem(self._fmt(f.size)))
             self.ble_table.setItem(row, 2, QTableWidgetItem(f"{f.duration}s"))
         self._append_log(f"BLE 列表：{len(files)} 个文件")
@@ -585,6 +725,10 @@ class MainWindow(QMainWindow):
     def _ble_download(self) -> None:
         rows = self._ble_selected_rows()
         if not rows:
+            return
+        if self._model_key == "ai08":
+            # Ai08 的 BLE 文件通道协议未实测，引导走 Wi-Fi，避免产出坏文件
+            self._append_log(tr("ble_ble_unsupported"))
             return
         self.ble_progress_bar.setValue(0)
         self.device_service.download(rows)

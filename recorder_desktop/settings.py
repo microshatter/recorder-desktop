@@ -62,6 +62,11 @@ class AppSettings:
     min_free_mb: int = 500  # 目标盘剩余空间不足时暂停导入
     ui_language: str = "zh_CN"  # zh_CN / en_US / ja_JP
     autostart: bool = False  # Windows 开机自启（HKCU Run）
+    asr_python: str = ""  # 3.12 ASR worker 解释器；空=自动探测
+    # Ai08 Wi-Fi 快传端点：协议默认 192.168.10.1:22000，允许在设置里覆盖
+    bt_tcp_host: str = "192.168.10.1"
+    bt_tcp_port: int = 22000
+    bt_tcp_bind: str = ""  # 可选：本机在该网段的 IP，强制走录音卡网卡
 
     @property
     def archive_path(self) -> Path:
