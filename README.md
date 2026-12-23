@@ -6,6 +6,9 @@ QS668 / CB08 与 Ai08 录音卡的 Windows / Linux 桌面应用（PySide6）：*
 >
 > **分支说明**：`older` 分支 = **Python 3.12**，ASR 在主进程内直跑（依赖 numpy 1.26）；`main` 分支 = **Python 3.14**，ASR 改为独立的 3.12 worker 进程。
 
+> [!WARNING]
+> This project is vibe coded with DeepSeek V4.1 Flash
+
 ## 当前能力
 
 - USB（大容量存储）自动发现：识别 `record` 目录中的 `.wav` / `.opus`（原始 40B/包）
