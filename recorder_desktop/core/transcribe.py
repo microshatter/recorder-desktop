@@ -8,12 +8,19 @@
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 from typing import Any
 
 from . import asr as _asr
 
 log = logging.getLogger("recorder_desktop.asr")
+
+# asr.py keeps its loaded models in module globals.  Auto-import and the HTTP
+# STT host share one LocalAsr instance, but keep a process-wide lock as a hard
+# boundary in case another caller constructs its own wrapper: FunASR inference
+# must never run concurrently against those globals.
+_INFERENCE_LOCK = threading.RLock()
 
 
 class AsrUnavailable(RuntimeError):
@@ -38,21 +45,52 @@ class LocalAsr:
         self._configured = True
         log.info("ASR 模型缓存目录：%s", self.model_cache_dir)
 
-    def transcribe(self, audio_path: Path) -> dict[str, Any]:
-        self._configure()
-        try:
-            result = _asr.transcribe_file_sync(
-                Path(audio_path),
-                language=self.language,
-                model="sensevoice",
-                spk=False,
-                device=self.device,
-                volume_gain="auto",
-            )
-        except _asr.AsrNotAvailable as exc:
-            raise AsrUnavailable(str(exc)) from exc
-        except Exception as exc:
-            raise AsrUnavailable(f"{type(exc).__name__}: {exc}") from exc
+    def preload(self) -> None:
+        """Load the local model without transcribing anything.
+
+        The STT server calls this before it starts listening so that a phone
+        never reaches a socket which is still downloading or loading a model.
+        """
+        with _INFERENCE_LOCK:
+            self._configure()
+            try:
+                _asr._get_model("sensevoice", self.device, _asr.SPK_MODEL_DEFAULT)
+            except _asr.AsrNotAvailable as exc:
+                raise AsrUnavailable(str(exc)) from exc
+            except Exception as exc:
+                raise AsrUnavailable(f"{type(exc).__name__}: {exc}") from exc
+
+    def transcribe(
+        self, audio_path: Path, *, language: str | None = None
+    ) -> dict[str, Any]:
+        with _INFERENCE_LOCK:
+            self._configure()
+            selected_language = self.language if language is None else language
+            if (
+                language is not None
+                and selected_language
+                not in _asr.MODELS["sensevoice"]["languages"]
+            ):
+                # The HTTP host may supply a per-request language.  Reject an
+                # unsupported API value as a 4xx without changing how errors
+                # from the desktop auto-import path are surfaced.
+                raise ValueError(
+                    f"unsupported language={selected_language!r}; expected one of "
+                    f"{list(_asr.MODELS['sensevoice']['languages'])}"
+                )
+            try:
+                result = _asr.transcribe_file_sync(
+                    Path(audio_path),
+                    language=selected_language,
+                    model="sensevoice",
+                    spk=False,
+                    device=self.device,
+                    volume_gain="auto",
+                )
+            except _asr.AsrNotAvailable as exc:
+                raise AsrUnavailable(str(exc)) from exc
+            except Exception as exc:
+                raise AsrUnavailable(f"{type(exc).__name__}: {exc}") from exc
         text = (result.get("text") or "").strip()
         result["text"] = text
         log.info("转写完成：%s（%d 字）", Path(audio_path).name, len(text))

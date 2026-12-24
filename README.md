@@ -15,6 +15,7 @@ QS668 / CB08 与 Ai08 录音卡的 Windows / Linux 桌面应用（PySide6）：*
 - 复制到档案目录（`archive/YYYY-MM-DD/`），`.part` 原子落盘，不覆盖同名文件
 - 保存前校验：WAV 的 RIFF/WAVE 与声明长度；raw Opus 的 40B 包结构；可选 SHA-256
 - 本地转写：SenseVoiceSmall（FunASR ONNX）+ VAD，**纯 CPU 可离线**；输出与音频同目录、同主名的 `.txt`
+- 本地 STT 服务：在「STT 服务」页按需启动 OpenAI 兼容的 `/v1/audio/transcriptions`，供 Android 端复用本机 SenseVoice 引擎
 - 安全删除：**默认关闭**；仅在"复制+校验+转写成功且文本非空"后，才删除卡内原文件（可勾选启用）
 - 干跑模式：只识别不动作，便于先验证
 - 任务表持久化（`%LOCALAPPDATA%\RecorderDesktop\state\tasks.json`），重启可继续/查看
@@ -87,6 +88,18 @@ powershell -ExecutionPolicy Bypass -File build.ps1
 2. 打开应用 → "自动导入"页：默认干跑可先看识别结果
 3. 关闭干跑 → 复制 + 转写；完成后在"打开档案目录"查看同名的 `.wav/.opus` 与 `.txt`
 4. 需要自动清卡时，勾选"转写成功后删除卡内文件"（会二次确认；失败/转写为空时不删）
+
+## 供 Android 连接（STT 服务页）
+
+1. 电脑与手机连接同一个局域网；在桌面端「STT 服务」页选择一个本机局域网 IPv4 地址和端口（默认 `8765`），点「启动服务」。首次启动会先加载模型，状态变为「运行中」后才会监听。
+2. 在 Android 的 AI 转写服务设置中填写页面显示的值：
+   - 服务地址：`http://<所选 IP>:<端口>/v1/audio/transcriptions`
+   - API Key：桌面端生成的访问密钥（可显示、复制，停止服务后可重新生成）
+   - 模型：`sensevoice`
+   - 请求形态：`OpenAI multipart`
+3. 点击 Android 设置页的「测试连接」或直接发起转写；桌面端「最近请求」会显示时间、客户端、文件名、结果和耗时。
+
+安全与边界：服务默认关闭，每次启动应用都要手动开启；监听地址限定为回环或私有 IPv4，并要求 Bearer 鉴权。只支持 WAV 音频的 `response_format=json`。这是明文 HTTP，仅用于可信局域网；应用不会修改防火墙规则，Windows 首次询问时只应允许专用网络。最小化到托盘时服务继续运行，显式停止或退出应用时关闭。HTTP 转写与 USB 自动导入共用同一个串行推理锁，因此不会并发运行 FunASR；新请求会排队或返回「忙」。
 
 ## 已知限制 / 下一步
 

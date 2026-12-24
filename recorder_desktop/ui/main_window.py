@@ -34,11 +34,13 @@ from PySide6.QtWidgets import (
 from .. import autostart, i18n
 from ..core.device_service import DeviceService
 from ..core.pipeline import AutoPipeline, TaskRecord, TaskStore
+from ..core.stt_server import SttHost
 from ..core.transcribe import LocalAsr
 from ..i18n import tr
 from ..logging_setup import log_file_path
 from ..qt_i18n import install_qt_translations
 from ..settings import AppSettings, config_dir
+from .stt_server_tab import SttServerTab
 
 log = logging.getLogger("recorder_desktop.ui")
 
@@ -57,11 +59,11 @@ class PipelineWorker(QObject):
     task_updated = Signal(object)
     card_status = Signal(str)
 
-    def __init__(self, settings: AppSettings):
+    def __init__(self, settings: AppSettings, asr: LocalAsr | None = None):
         super().__init__()
         self.settings = settings
         self._stop = threading.Event()
-        self.asr = LocalAsr(settings.model_cache_dir, language=settings.language)
+        self.asr = asr or LocalAsr(settings.model_cache_dir, language=settings.language)
         self.pipeline = AutoPipeline(
             settings,
             self.asr,
@@ -110,6 +112,10 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.settings = settings
         self.settings.ensure_dirs()
+        # One inference owner is shared by USB auto-import and the HTTP STT
+        # server.  LocalAsr serializes access to FunASR's module-level models.
+        self.asr = LocalAsr(settings.model_cache_dir, language=settings.language)
+        self.stt_host = SttHost(self.asr)
         self.device_service = DeviceService(
             self.settings.archive_path / "bt",
             on_log=lambda m: self.ble_log.emit(m),
@@ -182,6 +188,8 @@ class MainWindow(QMainWindow):
         tabs = QTabWidget(self)
         tabs.addTab(self._build_import_tab(), tr("tab_auto"))
         tabs.addTab(self._build_ble_tab(), tr("tab_ble"))
+        self.stt_tab = SttServerTab(self.stt_host, self.settings)
+        tabs.addTab(self.stt_tab, tr("tab_stt"))
         tabs.addTab(self._build_settings_tab(), tr("tab_settings"))
         tabs.addTab(self._build_log_tab(), tr("tab_log"))
         self.setCentralWidget(tabs)
@@ -303,7 +311,7 @@ class MainWindow(QMainWindow):
     # ---------------- worker ----------------
     def _start_worker(self) -> None:
         self._thread = QThread(self)
-        self._worker = PipelineWorker(self.settings)
+        self._worker = PipelineWorker(self.settings, self.asr)
         self._worker.moveToThread(self._thread)
         self._worker.log_line.connect(self._append_log)
         self._worker.task_updated.connect(self._on_task)
@@ -800,6 +808,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             self._append_log(tr("minimized_to_tray"))
             return
+        self.stt_host.stop(wait=True)
         self.device_service.shutdown()
         self._stop_worker()
         super().closeEvent(event)

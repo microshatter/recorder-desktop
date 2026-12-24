@@ -47,6 +47,7 @@ class MainWindowSmokeTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         try:
+            self.win.stt_host.stop(wait=True)
             self.win.device_service.shutdown()
         except Exception:  # noqa: BLE001
             pass
@@ -106,6 +107,13 @@ class MainWindowSmokeTest(unittest.TestCase):
         log = self.win.log_view.toPlainText() if hasattr(
             self.win, "log_view") else "".join(self.win._log_lines)
         self.assertTrue(log.strip())
+
+    def test_stt_tab_is_present_and_shares_engine(self) -> None:
+        tabs = self.win.centralWidget()
+        self.assertGreaterEqual(tabs.indexOf(self.win.stt_tab), 0)
+        self.assertEqual(tabs.tabText(tabs.indexOf(self.win.stt_tab)), "STT 服务")
+        self.assertIs(self.win.stt_host._asr, self.win.asr)
+        self.assertIs(self.win._worker.asr, self.win.asr)
 
 
 if __name__ == "__main__":

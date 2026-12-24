@@ -63,6 +63,11 @@ class AppSettings:
     ui_language: str = "zh_CN"  # zh_CN / en_US / ja_JP
     autostart: bool = False  # Windows 开机自启（HKCU Run）
     asr_python: str = ""  # 3.12 ASR worker 解释器；空=自动探测
+    # 本地 STT HTTP 服务：监听地址/端口与 Android 连接所用的 Bearer 密钥。
+    # 服务不会随应用自动启动，见 SttHost 生命周期。
+    stt_bind_host: str = "127.0.0.1"
+    stt_port: int = 8765
+    stt_api_key: str = ""
     # Ai08 Wi-Fi 快传端点：协议默认 192.168.10.1:22000，允许在设置里覆盖
     bt_tcp_host: str = "192.168.10.1"
     bt_tcp_port: int = 22000
